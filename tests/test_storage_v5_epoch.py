@@ -1,4 +1,5 @@
 from contextlib import closing
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
@@ -653,7 +654,7 @@ def test_full_source_scan_requires_an_authenticated_existing_stage(epoch, monkey
         "storage-v5", "--scope", str(epoch.scratch), "rotate", "--workspace", str(epoch.root),
         "--expected-epoch-id", read(epoch.database)[0]["epoch_id"], "--allow-full-source-scan",
         "--repository", str(epoch.scratch / "repository"), "--repository-id", "a" * 64,
-        "--kopia-executable", sys.executable,
+        "--kopia-executable", str(Path(sys.executable).resolve(strict=True)),
     ])
     with pytest.raises(RecoveryError, match="ROTATION_FULL_SCAN_REQUIRES_VERIFIED_STAGE"):
         run(args)

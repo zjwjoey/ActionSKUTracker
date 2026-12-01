@@ -114,7 +114,7 @@ def test_workflow_preflight_refuses_before_allocating(operation, tmp_path):
     args = Namespace(scope=scope, limit_bytes=measure(scope).charged_bytes,
                      v5_action=operation, workspace=root, database_id="fixture", target="restore-case.sqlite3",
                      sequence=0, commit_id=None, repository=repo, repository_id="a"*64,
-                     kopia_executable=Path(sys.executable), receipt=receipt, timeout_seconds=1800,
+                     kopia_executable=Path(sys.executable).resolve(strict=True), receipt=receipt, timeout_seconds=1800,
                      replay_workspace_bytes=None)
     with pytest.raises(CapacityExceeded, match="V5_SCOPE_CAPACITY_EXCEEDED"):
         run(args)
