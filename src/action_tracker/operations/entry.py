@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 import json
 import uuid
@@ -7,6 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from ..database.integration import database_path
+from ..database.connection import active_recovery_epoch, bind_recovery_epoch
 from ..database.production import validate_production_database
 from ..services.gitutil import git_commit_info
 from ..services.runtime import is_process_alive
@@ -20,6 +22,12 @@ def run_production(cfg: dict[str, Any], *, business_date: str, resume: bool = Fa
                    dry_run: bool = False, no_network: bool = False, run_id: str | None = None) -> dict[str, Any]:
     root = Path(cfg["project_root"]) / "runtime" / "reports" / "daily"
     db = database_path(cfg)
+    recovery = active_recovery_epoch(db)
+    from .storage_v5_cli import configured_candidate, require_isolated_outputs
+    configured_recovery = configured_candidate(cfg, db) if recovery is None else None
+    recovery = recovery or configured_recovery
+    if recovery is not None:
+        require_isolated_outputs(recovery, cfg)
     report_root = Path(cfg["project_root"]) / "runtime" / "reports" / "daily"
     auto_selected = False
     if run_id and not resume:
@@ -213,9 +221,18 @@ def run_production(cfg: dict[str, Any], *, business_date: str, resume: bool = Fa
             return StepResult("SUCCESS", {"delegated": True, "commit_status": "FULL_COMMIT", "commit_id": commit_id, "recovery": recovered})
         return StepResult("SUCCESS", {"delegated": True, "commit_status": status, "commit_id": result.get("commit_id"), "reason": "compatibility export handled by delegated chain"})
 
+    def backup_step() -> StepResult:
+        if recovery is None:
+            return StepResult("SUCCESS", backup_sqlite(
+                db, Path(cfg["paths"]["backups"]) / business_date / f"{run_id}.sqlite3",
+                run_id=run_id, code_version=git_commit_info(),
+            ))
+        from .storage_v5_cli import shared_baseline
+        return StepResult("SUCCESS", shared_baseline(recovery))
+
     steps: dict[str, Any] = {
         "PREFLIGHT": lambda: StepResult("SUCCESS", {**production_preflight(cfg, db, report_root), "code_version": git_commit_info()}),
-        "BACKUP": lambda: StepResult("SUCCESS", backup_sqlite(db, Path(cfg["paths"]["backups"]) / business_date / f"{run_id}.sqlite3", run_id=run_id, code_version=git_commit_info())),
+        "BACKUP": backup_step,
         "COLLECTION": collect_existing_chain,
         "QA": qa_step,
         "DB_COMMIT": db_commit_step,
@@ -231,7 +248,9 @@ def run_production(cfg: dict[str, Any], *, business_date: str, resume: bool = Fa
     runner = ProductionRunner(root=root, business_date=business_date, run_id=run_id, steps=steps, lock_dir=Path(cfg["paths"]["state"]))
     # Backup artifact needs the generated run id in its manifest; runner's
     # backup step is still safe if the destination is fixed per business date.
-    result = runner.run(resume=resume, from_step=from_step)
+    binding = bind_recovery_epoch(configured_recovery, task_id=run_id) if configured_recovery else nullcontext()
+    with binding:
+        result = runner.run(resume=resume, from_step=from_step)
     if transient_task is not None:
         try:
             result['transient_workspace'] = record_run_workspace(transient_task)

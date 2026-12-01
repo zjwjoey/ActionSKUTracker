@@ -63,6 +63,63 @@ def test_partial_apply_preserves_other_field_state_and_hash(tmp_path):
         assert rows["details"] == ("旧详情", "VERIFIED", "CURRENT", rows["details"][3])
 
 
+def test_v5_apply_keeps_patch_approval_and_replays(tmp_path):
+    from action_tracker.database.connection import bind_recovery_epoch
+    from action_tracker.operations.storage_lifecycle import create_candidate
+    from action_tracker.operations.storage_v5_epoch import Epoch
+
+    scratch = tmp_path / "isolated"
+    create_candidate(scratch, protected_roots=[])
+    root = scratch / "task-apply"
+    root.mkdir()
+    staging = _primary(root)
+    epoch = Epoch(scratch, root)
+    staging.rename(epoch.database)
+    epoch.initialize(database_id="v5-apply-fixture")
+    with bind_recovery_epoch(epoch, task_id="formal-apply"):
+        _patch(epoch.database, "test-v5-patch", "description", "旧描述", "新描述")
+        result = apply_approved_localization_patches(
+            epoch.database, patch_ids=["test-v5-patch"], expected_base_commit_id="C1",
+            actor="human", run_id="recovery-apply",
+        )
+    assert result["applied_fields"] == 1
+    target = root / "restore-apply.sqlite3"
+    proof = epoch.restore(target, commit_id=result["commit_id"])
+    assert proof["sequence"] == 3
+    with connect(target) as db:
+        assert db.execute("SELECT description FROM product_localizations WHERE language='zh'").fetchone()[0] == "新描述"
+
+
+def test_v5_history_source_absence_closure_is_replayable(tmp_path):
+    from action_tracker.database.connection import bind_recovery_epoch
+    from action_tracker.database.provenance_closure import apply_source_absence_closures
+    from action_tracker.operations.storage_lifecycle import create_candidate
+    from action_tracker.operations.storage_v5_epoch import Epoch
+
+    scratch = tmp_path / "isolated"
+    create_candidate(scratch, protected_roots=[])
+    root = scratch / "task-history"
+    root.mkdir()
+    staging = _primary(root)
+    with connect(staging) as db:
+        db.execute("UPDATE product_localizations SET description=NULL WHERE official_sku='1001'")
+    epoch = Epoch(scratch, root)
+    staging.rename(epoch.database)
+    epoch.initialize(database_id="v5-closure-fixture")
+    with bind_recovery_epoch(epoch, task_id="history-absence"):
+        result = apply_source_absence_closures(
+            epoch.database, sku_fields=[("1001", "description")],
+            expected_base_commit_id="C1", actor="human:fixture", run_id="history-absence",
+        )
+    assert result["applied_fields"] == 1
+    target = root / "restore-history.sqlite3"
+    assert epoch.restore(target, commit_id=result["commit_id"])["sequence"] == 1
+    with connect(target) as db:
+        assert db.execute(
+            "SELECT review_status FROM localization_fields WHERE field_name='description'"
+        ).fetchone()[0] == "APPROVED_SOURCE_ABSENT"
+
+
 def test_stale_bundle_and_old_value_are_rejected(tmp_path):
     path = _primary(tmp_path)
     _patch(path, "p1", "description", "旧描述", "新描述")

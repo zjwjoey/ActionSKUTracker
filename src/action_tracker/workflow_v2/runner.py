@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -87,13 +88,22 @@ class WorkflowV2Runner:
         if not self.production_primary:
             return self._run(resume=resume)
         from ..services.runtime import RunLock
+        from ..database.connection import active_recovery_epoch, bind_recovery_epoch
         from ..database.integration import latest_commit_id
+        from ..operations.storage_v5_cli import configured_candidate, require_isolated_outputs
+        active = active_recovery_epoch(self.temp_db)
+        configured = None if active else configured_candidate(self.cfg, self.temp_db)
+        recovery = active or configured
         state_dir = Path((self.cfg.get('paths') or {}).get('state') or Path(self.cfg.get('project_root') or self.root) / 'runtime' / 'state')
+        if recovery:
+            require_isolated_outputs(recovery, self.cfg, self.root, self.directory, state_dir)
         self._production_lock = RunLock(state_dir)
         self._production_lock.acquire(self.context.workflow_run_id, command='data-update-v2')
         try:
             self._expected_primary_head = latest_commit_id(self.temp_db)
-            return self._run(resume=resume)
+            binding = bind_recovery_epoch(configured, task_id=self.context.workflow_run_id) if configured else nullcontext()
+            with binding:
+                return self._run(resume=resume)
         finally:
             self._production_lock.release()
 
@@ -124,9 +134,13 @@ class WorkflowV2Runner:
             if prior_hash and current_hash and prior_hash != current_hash:
                 raise ValueError("CONFIG_CHANGED_SINCE_RUN")
             if prior.get("context"):
-                self.context = WorkflowContext.from_dict(prior["context"])
-                if self.context.database_path:
-                    self.temp_db = Path(self.context.database_path)
+                restored = WorkflowContext.from_dict(prior["context"])
+                if restored.database_path:
+                    previous_db = Path(restored.database_path)
+                    if self.production_primary and previous_db.resolve() != self.temp_db.resolve():
+                        raise ValueError("WORKFLOW_RESUME_DATABASE_MISMATCH")
+                    self.temp_db = previous_db
+                self.context = restored
             self.stages = {key: StageResult(value.get("status", "PASS"), value.get("details", {}), value.get("error_code"), bool(value.get("retryable"))) for key, value in (prior.get("stages") or {}).items()}
             self.report.update(prior.get("report") or {})
             self.source_readiness = self._load_json_artifact("source_readiness.json", {})
@@ -410,10 +424,16 @@ class WorkflowV2Runner:
         # integrity, foreign keys and database identity; a plain file copy is
         # not sufficient for a live SQLite database.
         from ..operations.backup import backup_sqlite
-        backup_root = Path((self.cfg.get("paths") or {}).get("backups") or self.root / "backups")
-        backup_path = backup_root / "workflow_v2" / self.context.business_date / f"{self.context.workflow_run_id}.sqlite3"
+        from ..database.connection import active_recovery_epoch
+        from ..operations.storage_v5_cli import shared_baseline
+        recovery = active_recovery_epoch(self.temp_db)
         try:
-            evidence = backup_sqlite(self.temp_db, backup_path, run_id=self.context.workflow_run_id)
+            if recovery:
+                evidence = shared_baseline(recovery)
+            else:
+                backup_root = Path((self.cfg.get("paths") or {}).get("backups") or self.root / "backups")
+                backup_path = backup_root / "workflow_v2" / self.context.business_date / f"{self.context.workflow_run_id}.sqlite3"
+                evidence = backup_sqlite(self.temp_db, backup_path, run_id=self.context.workflow_run_id)
         except Exception as exc:
             return StageResult("BLOCKED", {"reason": "PRODUCTION_BACKUP_FAILED", "error": str(exc)}, "PRODUCTION_BACKUP_FAILED")
         _write_json(self.directory / "production_backup.json", evidence)
@@ -999,7 +1019,8 @@ class WorkflowV2Runner:
         if not self.auto_export:
             self.context.export_pending = True
             return StageResult("PENDING", {"reason": "OPERATOR_PUBLICATION_REQUIRED", "production_mutation": False}, retryable=True)
-        staging = self.directory / "staging"; staging.mkdir(exist_ok=True)
+        staging = self.directory / "staging"
+        staging.mkdir(parents=True, exist_ok=True)
         pending = staging / ".pending"
         if pending.exists():
             shutil.rmtree(pending)

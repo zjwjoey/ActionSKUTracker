@@ -169,6 +169,9 @@ tests/test_storage_foundation.py
 
 # CI_SAFE: P2 isolated file roots and owned scratch fixtures.
 tests/test_storage_lifecycle.py
+tests/test_storage_v5_capacity.py
+tests/test_storage_v5_changes.py
+tests/test_storage_v5_epoch.py
 
 # CI_SAFE: Kopia config/error guards and mocked CLI/TLS, no cloud access.
 tests/test_kopia_connectivity.py

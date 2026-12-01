@@ -190,6 +190,41 @@ def test_write_timeout_is_not_retried_and_hides_diagnostics(backend, monkeypatch
     assert "synthetic-secret" not in str(exc.value)
 
 
+def test_snapshot_capacity_probe_terminates_only_its_upload_process(backend, monkeypatch):
+    from action_tracker.operations.storage_v5_capacity import CapacityExceeded
+
+    class OwnedUpload:
+        def __init__(self):
+            self.returncode = None
+            self.communications = 0
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, timeout=None):
+            self.communications += 1
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired("owned upload fixture", timeout)
+            return "", ""
+
+        def kill(self):
+            self.returncode = -1
+
+    child = OwnedUpload()
+    monkeypatch.setattr(k.subprocess, "Popen", lambda *args, **kwargs: child)
+    snapshots = []
+    def probe():
+        snapshots.append(child.poll())
+        if len(snapshots) == 2:
+            raise CapacityExceeded("V5_PEAK_RESERVATION_EXCEEDED", {"synthetic": True})
+    backend.snapshot_capacity_probe = probe
+    with pytest.raises(CapacityExceeded, match="V5_PEAK_RESERVATION_EXCEEDED"):
+        backend._run(["snapshot", "create", "fixture"])
+    assert snapshots == [None, None]
+    assert child.returncode == -1
+    assert child.communications == 2
+
+
 def test_read_retry_is_bounded(backend, monkeypatch):
     calls = mock_cli(monkeypatch, lambda args: subprocess.CompletedProcess(args, 1, "", "deadline synthetic-secret"))
     with pytest.raises(k.BackendError, match="^CONNECTION_TIMEOUT$"):
@@ -235,6 +270,41 @@ def test_unknown_outcome_with_no_manifest_never_writes(backend, tmp_path, monkey
     with pytest.raises(k.BackendError, match="SNAPSHOT_OUTCOME_UNRESOLVED"):
         backend.create_snapshot(source, backup_set_id="set-1", upload_limit_bytes=1024**2, resume_only=True)
     assert all("create" not in args for args, _ in calls)
+
+
+def test_v5_recognizes_and_can_retry_kopia_nested_upload_limit(backend, tmp_path, monkeypatch):
+    source = tmp_path / "stage"
+    source.mkdir()
+    (source / "f").write_bytes(b"abc")
+    inventory = k._source_inventory(source, content_hash=True)
+    tag = "v5-base-limit-fixture"
+    interrupted = snapshot(source, inventory)
+    interrupted["tags"]["tag:backup-set"] = tag
+    interrupted["rootEntry"]["summ"] = {"incomplete": "limit reached", "size": 0, "files": 0}
+    assert k.KopiaBackend._snapshot(interrupted)["incomplete"]
+    def failing(args):
+        return status() if "status" in args else (interrupted if "create" in args else [])
+    mock_cli(monkeypatch, failing)
+    with pytest.raises(k.BackendError, match="KOPIA_UPLOAD_LIMIT_EXCEEDED"):
+        backend.create_snapshot(source, backup_set_id=tag, upload_limit_bytes=1024**2)
+
+    complete = snapshot(source, inventory)
+    complete["id"] = "a" * 32
+    complete["tags"]["tag:backup-set"] = tag
+    def retry(args):
+        return status() if "status" in args else (complete if "create" in args else [interrupted])
+    calls = mock_cli(monkeypatch, retry)
+    with pytest.raises(k.BackendError, match="SNAPSHOT_OUTCOME_UNRESOLVED"):
+        backend.create_snapshot(source, backup_set_id=tag, upload_limit_bytes=2*1024**2, resume_only=True)
+    assert not any("create" in args for args, _ in calls)
+    recovered = backend.create_snapshot(source, backup_set_id=tag, upload_limit_bytes=2*1024**2)
+    assert recovered["snapshot_id"] == complete["id"]
+    mock_cli(monkeypatch, lambda args: status() if "status" in args else [interrupted, complete])
+    assert backend.create_snapshot(source, backup_set_id=tag, upload_limit_bytes=2*1024**2,
+                                   resume_only=True)["reused"]
+    (source / "f").write_bytes(b"new")
+    with pytest.raises(k.BackendError, match="KOPIA_BACKUP_SET_SNAPSHOT_CONFLICT"):
+        backend.create_snapshot(source, backup_set_id=tag, upload_limit_bytes=2*1024**2)
 
 
 def test_duplicate_tag_is_conflict(backend, tmp_path, monkeypatch):
@@ -343,3 +413,16 @@ def test_ignore_files_cannot_silently_drop_staged_assets(tmp_path):
     (tmp_path / ".kopiaignore").write_text("*", encoding="utf8")
     with pytest.raises(k.BackendError, match="STAGED_IGNORE_FILE_FORBIDDEN"):
         k._source_inventory(tmp_path)
+def test_explicit_kopia_cache_caps_are_forwarded(tmp_path):
+    config = k.BackendConfig(
+        provider="filesystem", repository_path=str(tmp_path / "repository"),
+        content_cache_limit_mib=64, metadata_cache_limit_mib=32,
+    )
+    backend = k.KopiaBackend(config, k.BackendCredentials(), tmp_path / "workspace")
+    args = backend._connection_args("connect", readonly=True)
+    assert "--content-cache-size-mb=64" in args
+    assert "--content-cache-size-limit-mb=64" in args
+    assert "--metadata-cache-size-mb=32" in args
+    assert "--metadata-cache-size-limit-mb=32" in args
+    with pytest.raises(k.BackendError, match="KOPIA_CACHE_LIMIT_INVALID"):
+        k.BackendConfig(content_cache_limit_mib=False)

@@ -124,3 +124,25 @@ def test_carried_detail_does_not_advance_success_and_pending_preserves_it(tmp_pa
     state = ProductionRepository(path).load_detail_states()["1001"]
     assert state["detail_last_success_at"] == stamp and state["detail_last_success_run_id"] == "actual"
     assert state["detail_status"] == "ACCESS_INTERRUPTED"
+def test_v5_detail_correction_records_verified_success_and_recovers(tmp_path):
+    from action_tracker.database.connection import bind_recovery_epoch
+    from action_tracker.operations.storage_lifecycle import create_candidate
+    from action_tracker.operations.storage_v5_epoch import Epoch
+
+    scratch = tmp_path / "isolated"
+    create_candidate(scratch, protected_roots=[])
+    root = scratch / "task-detail"
+    root.mkdir()
+    epoch = Epoch(scratch, root)
+    _primary_db(epoch.database)
+    epoch.initialize(database_id="detail-fixture")
+    stamp = datetime.now(timezone.utc).isoformat()
+    with bind_recovery_epoch(epoch, task_id="detail"):
+        result = apply_detail_corrections(
+            epoch.database, parent_run_id="parent", mode="APPLY",
+            details_by_sku={"1001": {"desc_es": "old desc", "details_es": "old details"}},
+            detail_verified_at={"1001": stamp},
+        )
+    target = root / "restore-detail.sqlite3"
+    assert epoch.restore(target, commit_id=result["commit_id"])["sequence"] == 1
+    assert ProductionRepository(target).load_detail_states()["1001"]["detail_last_success_at"] == stamp

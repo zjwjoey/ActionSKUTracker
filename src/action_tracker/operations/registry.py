@@ -169,9 +169,22 @@ def _retry_registry_unlocked(cfg: Mapping[str, Any], *, source_run_id: str, fact
 
 
 def retry_registry(cfg: Mapping[str, Any], *, source_run_id: str, fact_commit_id: str, business_date: str) -> dict[str, Any]:
+    from contextlib import nullcontext
+
+    from ..database.connection import active_recovery_epoch, bind_recovery_epoch
+    from .storage_v5_cli import configured_candidate, require_isolated_outputs
+
+    database = database_path(cfg)
+    active = active_recovery_epoch(database)
+    configured = None if active else configured_candidate(cfg, database)
+    recovery = active or configured
+    if recovery:
+        require_isolated_outputs(recovery, cfg)
     lock = RunLock(Path(cfg['paths']['state']))
     lock.acquire(source_run_id, command='registry-retry')
     try:
-        return _retry_registry_unlocked(cfg, source_run_id=source_run_id, fact_commit_id=fact_commit_id, business_date=business_date)
+        binding = bind_recovery_epoch(configured, task_id=f"registry-retry-{source_run_id}-{fact_commit_id}") if configured else nullcontext()
+        with binding:
+            return _retry_registry_unlocked(cfg, source_run_id=source_run_id, fact_commit_id=fact_commit_id, business_date=business_date)
     finally:
         lock.release()

@@ -131,8 +131,12 @@ def verified_backup(source: Path, destination: Path, *, run_id: str,
     source, destination = Path(source).resolve(), Path(destination).resolve()
     if not source.is_file():
         raise StorageError("DB_MISSING")
-    if source == destination:
+    if source == destination or (destination.exists() and source.samefile(destination)):
         raise StorageError("BACKUP_SOURCE_IS_DESTINATION")
+    from ..database.connection import recovery_managed
+    with read_database(source) as probe:
+        if recovery_managed(probe):
+            raise StorageError("BACKUP_USE_V5_EPOCH")
     destination.parent.mkdir(parents=True, exist_ok=True)
     asset_path = Path(str(destination) + ".asset.json")
     if destination.exists() and asset_path.is_file():

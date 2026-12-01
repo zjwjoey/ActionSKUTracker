@@ -40,6 +40,40 @@ def test_v2_commit_is_atomic_and_idempotent(tmp_path: Path):
         assert conn.execute("select value from schema_metadata where key='schema_version'").fetchone()[0] == "2.0.0"
 
 
+def test_v5_formal_commit_uses_recovery_boundary_and_keeps_resume(tmp_path):
+    import sqlite3
+
+    from action_tracker.database.connection import bind_recovery_epoch
+    from action_tracker.operations.storage_lifecycle import create_candidate
+    from action_tracker.operations.storage_v5_epoch import Epoch, head
+
+    scratch = tmp_path / "isolated"
+    create_candidate(scratch, protected_roots=[])
+    root = scratch / "task-daily"
+    root.mkdir()
+    epoch = Epoch(scratch, root)
+    ProductionWriter(epoch.database)
+    epoch.initialize(database_id="v5-formal-commit-fixture")
+    writer = ProductionWriter(epoch.database)
+    bundle = _bundle()
+    with pytest.raises(RuntimeError, match="RECOVERY_WRITE_CONTEXT_REQUIRED"):
+        writer.commit(bundle)
+    with connect(epoch.database) as unmanaged:
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            unmanaged.execute("DELETE FROM runs")
+    with bind_recovery_epoch(epoch, task_id="formal-daily"):
+        commit_id = writer.commit(bundle)
+        assert writer.commit(bundle) == commit_id
+    with connect(epoch.database) as db:
+        assert head(db)["sequence"] == 1
+        assert head(db)["business_commit"] == commit_id
+    restored = root / "restore-daily.sqlite3"
+    proof = epoch.restore(restored, commit_id=commit_id)
+    assert proof["status"] == "PASS"
+    with connect(restored) as db:
+        assert db.execute("SELECT official_sku FROM products").fetchone()[0] == "1001"
+
+
 def test_writer_binds_zh_field_provenance_to_spanish_source_not_target(tmp_path: Path):
     db = tmp_path / "action.db"
     bundle = CommitBundle(

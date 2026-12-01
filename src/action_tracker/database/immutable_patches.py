@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .connection import connect
+from .connection import connect, write_transaction
 from .schema import migrate_v2
 
 LOCALIZATION_FIELDS = frozenset({"name", "cat1", "cat2", "spec", "description", "details"})
@@ -79,8 +79,11 @@ def record_source_fact_versions(
     if not run_id or not official_sku or not source_name:
         raise ImmutablePatchError("SOURCE_FACT_IDENTITY_MISSING")
     now = _now(); inserted = 0
-    with connect(Path(db_path)) as db:
-        _migrate_compatible(Path(db_path)); table = canonical_fact_version_table(db)
+    path = Path(db_path)
+    _migrate_compatible(path)
+    batch_id = _digest(json.dumps([official_sku, source_name, facts, observed_at], sort_keys=True, default=str))
+    with write_transaction(path, operation="source-facts", run_id=run_id, batch_id=batch_id) as db:
+        table = canonical_fact_version_table(db)
         if table == "product_fact_versions":
             raw_payload = {field: _text(values.get("raw")) for field, values in facts.items()}
             normalized_payload = {field: _text(values.get("normalized")) for field, values in facts.items()}
@@ -132,8 +135,13 @@ def create_localization_patch(
     if _text(old_value) == _text(new_value) and not allow_noop:
         raise ImmutablePatchError("PATCH_NO_VALUE_CHANGE")
     allowlist = tuple(sorted({str(item).strip() for item in source_allowlist if str(item).strip()})); now = _now()
-    with connect(Path(db_path)) as db:
-        _migrate_compatible(Path(db_path)); columns = _columns(db, "localization_patches")
+    path = Path(db_path)
+    _migrate_compatible(path)
+    batch_id = _digest(json.dumps([official_sku, language, field_name, old_value, new_value, source_hash,
+                                   allowlist, created_by, evidence, parent_patch_id, reason, allow_noop],
+                                  sort_keys=True, default=str))
+    with write_transaction(path, operation="patch-create", run_id=patch_id, batch_id=batch_id) as db:
+        columns = _columns(db, "localization_patches")
         values: dict[str, Any] = {"patch_id": patch_id, "official_sku": official_sku, "language": language,
             "field_name": field_name, "old_value": old_value, "new_value": new_value,
             "source_hash": source_hash, "created_by": created_by}
@@ -157,8 +165,10 @@ def append_patch_event(db_path: Path, *, patch_id: str, event_type: str, actor: 
     """Append the next valid event; existing patch/event rows are immutable."""
     if event_type not in PATCH_EVENTS or event_type == "PATCH_CREATED": raise ImmutablePatchError("PATCH_EVENT_NOT_ALLOWED")
     now = _now(); event_id = _digest("|".join((patch_id, event_type, actor, now, json.dumps(evidence or {}, sort_keys=True))))
-    with connect(Path(db_path)) as db:
-        _migrate_compatible(Path(db_path))
+    path = Path(db_path)
+    _migrate_compatible(path)
+    batch_id = _digest(json.dumps([event_type, actor, evidence or {}], sort_keys=True))
+    with write_transaction(path, operation="patch-event", run_id=patch_id, batch_id=batch_id) as db:
         if not db.execute("SELECT 1 FROM localization_patches WHERE patch_id=?", (patch_id,)).fetchone(): raise ImmutablePatchError("PATCH_NOT_FOUND")
         current = _latest_event(db, patch_id)
         transitions = _TRANSITIONS

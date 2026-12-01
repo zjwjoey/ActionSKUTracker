@@ -204,8 +204,7 @@ def evaluate_and_persist(db_path: Path, run_id: str, payload: Mapping[str, Any],
                                     observation_date=str(payload.get("observation_date") or payload.get("run_date") or "") or None)
     # Persist the result's enriched rows so the selected healthy baselines and
     # deltas are not lost between evaluation and the audit trail.
-    repo.save_metrics([*result.metrics, state_metric])
-    repo.save_issues(result.drift_issues)
+    repo.save_collection_evidence(run_id, [*result.metrics, state_metric], result.drift_issues)
     return result
 
 

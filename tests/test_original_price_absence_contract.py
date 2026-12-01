@@ -104,6 +104,31 @@ def seed(tmp_path):
     return path,head,item
 
 
+def test_v5_price_correction_reuses_recovery_and_honors_preview(tmp_path):
+    from action_tracker.database.connection import bind_recovery_epoch
+    from action_tracker.operations.storage_lifecycle import create_candidate
+    from action_tracker.operations.storage_v5_epoch import Epoch, head as recovery_head
+
+    scratch = tmp_path / "isolated"
+    create_candidate(scratch, protected_roots=[])
+    root = scratch / "task-price"
+    root.mkdir()
+    staging, base, item = seed(root)
+    epoch = Epoch(scratch, root)
+    staging.rename(epoch.database)
+    epoch.initialize(database_id="v5-price-fixture")
+    inputs = {"items": [item], "expected_base_commit_id": base, "business_date": "2026-10-12"}
+    preview = apply_verified_original_price_absence(epoch.database, **inputs, dry_run=True)
+    assert preview["status"] == "PREVIEW"
+    with bind_recovery_epoch(epoch, task_id="price"):
+        applied = apply_verified_original_price_absence(epoch.database, **inputs)
+        assert apply_verified_original_price_absence(epoch.database, **inputs)["status"] == "NOOP"
+    with connect(epoch.database) as db:
+        assert recovery_head(db)["sequence"] == 1
+    result = epoch.restore(root / "restore-price.sqlite3", commit_id=applied["commit_id"])
+    assert result["status"] == "PASS"
+
+
 def test_price_correction_is_atomic_idempotent_and_preserves_history(tmp_path):
     path,head,item=seed(tmp_path)
     kwargs=dict(items=[item],expected_base_commit_id=head,business_date='2026-10-12')

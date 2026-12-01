@@ -4,14 +4,15 @@ Uses the existing Registry, delegated approval and immutable Apply APIs.
 No collection, provider calls, direct PRIMARY upserts or historical work.
 """
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from action_tracker.config import load_settings
-from action_tracker.database.connection import connect
-from action_tracker.database.integration import regenerate_compatibility_exports
+from action_tracker.database.connection import bind_recovery_epoch, connect
+from action_tracker.database.integration import database_path, regenerate_compatibility_exports
 from action_tracker.database.production import apply_approved_localization_patches
 from action_tracker.database.repository import ProductionRepository
 from action_tracker.knowledge.storage import KnowledgeStore
@@ -24,6 +25,7 @@ from action_tracker.localization.qa import guard_translation
 from action_tracker.localization.runtime_builder import build_translation_runtime
 from action_tracker.services.hashing import localization_source_hash, localization_field_source_hash
 from action_tracker.services.runtime import RunLock
+from action_tracker.operations.storage_v5_cli import configured_candidate, require_isolated_outputs, shared_baseline
 
 
 FIELDS = dict(zip(("name", "cat1", "cat2", "spec", "description", "details"),
@@ -56,6 +58,11 @@ def main():
                         help="Reuse a verified task-start backup only while committed HEAD is unchanged")
     args = parser.parse_args()
     cfg = load_settings()
+    recovery = configured_candidate(cfg, database_path(cfg))
+    if recovery:
+        require_isolated_outputs(recovery, cfg, args.output)
+        if args.verified_backup_report:
+            raise ValueError("V5_REVIEW_REQUIRES_SHARED_BASELINE_PROOF")
     runtime = build_translation_runtime(cfg, allow_provider=False)
     repo = ProductionRepository(runtime.db_path)
     scope = json.loads(args.scope.read_text(encoding="utf-8"))
@@ -70,7 +77,10 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     lock = RunLock(Path(cfg["paths"]["state"]))
     lock.acquire(args.batch_id, command="current-localization-reviewed-apply")
-    try:
+    with ExitStack() as resources:
+        resources.callback(lock.release)
+        if recovery and args.commit:
+            resources.enter_context(bind_recovery_epoch(recovery, task_id=args.batch_id))
         records = {r["sku"]: r for r in repo.load_current_export_records()}
         evidence_hash = hashlib.sha256(args.review.read_bytes()).hexdigest()
         outcomes, prepared = [], []
@@ -123,7 +133,10 @@ def main():
             return
         backup_path = Path(cfg["paths"]["backups"]) / "current_localization" / (args.batch_id + ".sqlite3")
         backup_report = args.output / "backup.json"
-        if not backup_report.exists():
+        if recovery:
+            proof = shared_baseline(recovery)
+            (args.output / "v5_recovery.json").write_text(json.dumps(proof, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif not backup_report.exists():
             if args.verified_backup_report:
                 backup = json.loads(args.verified_backup_report.read_text(encoding="utf-8"))
                 restored = Path(backup["restore"])
@@ -183,8 +196,6 @@ def main():
                   "apply": applied, "sync": sync, "qwen_calls": 0}
         (args.output / "apply_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         print(json.dumps({"reviewed": len(prepared), "blocked": len(blocked), "apply": applied}, ensure_ascii=False, default=str))
-    finally:
-        lock.release()
 
 
 if __name__ == "__main__":

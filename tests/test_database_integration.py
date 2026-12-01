@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from action_tracker.database.integration import (
     acknowledge_compatibility_exports,
     build_daily_bundle,
@@ -320,8 +322,21 @@ def test_bundle_preserves_last_run_id_for_untouched_historical_rows(tmp_path: Pa
     assert lifecycle["1002"]["last_run_id"] == "historical-run"
 
 
-def test_image_manifest_metadata_mirrors_without_bytes(tmp_path: Path):
+@pytest.mark.parametrize("managed", (False, True))
+def test_image_manifest_metadata_mirrors_without_bytes(tmp_path: Path, managed):
     cfg = _cfg(tmp_path, mode="SQLITE_PRIMARY")
+    from contextlib import nullcontext
+    from action_tracker.database.connection import bind_recovery_epoch
+    from action_tracker.operations.storage_lifecycle import create_candidate
+    from action_tracker.operations.storage_v5_epoch import Epoch, head
+
+    if managed:
+        scope = tmp_path / "isolated"
+        create_candidate(scope, protected_roots=[])
+        root = scope / "image"
+        root.mkdir()
+        epoch = Epoch(scope, root)
+        cfg["storage"]["db_path"] = epoch.database
     commit_daily_bundle(cfg, _bundle(cfg), mode="SQLITE_PRIMARY")
     from action_tracker.images.assets import ImageAssetRecord, ImageManifest
     from action_tracker.database.production import persist_image_manifest
@@ -333,8 +348,20 @@ def test_image_manifest_metadata_mirrors_without_bytes(tmp_path: Path):
         normalize_status="PASS", qa_status="PASS", master_width=250, master_height=250,
     ))
     manifest.save()
-    result = persist_image_manifest(cfg["storage"]["db_path"], manifest_path)
+    if managed:
+        epoch.initialize(database_id="image-epoch")
+    with bind_recovery_epoch(epoch, task_id="image-metadata") if managed else nullcontext():
+        result = persist_image_manifest(cfg["storage"]["db_path"], manifest_path)
+        if managed:
+            assert persist_image_manifest(epoch.database, manifest_path) == result
     assert result["upserted"] == 1
+    if managed:
+        from action_tracker.database.connection import connect
+        restored = epoch.root / "restore-image.sqlite3"
+        assert epoch.restore(restored, sequence=1)["status"] == "PASS"
+        with connect(restored) as db:
+            assert head(db)["sequence"] == 1
+            assert db.execute("SELECT width FROM image_assets WHERE official_sku='1001'").fetchone()[0] == 250
 
 
 def test_minimal_historical_rows_do_not_clear_official_facts(tmp_path: Path):

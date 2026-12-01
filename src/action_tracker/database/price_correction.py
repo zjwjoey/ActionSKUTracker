@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 import uuid
 from zoneinfo import ZoneInfo
 
-from .connection import connect
+from .connection import connect, write_transaction
 from .production import ProductionDatabaseError, supersede_older_export_sync
 
 
@@ -38,11 +38,19 @@ def validate_original_price_absence(item: dict, product: dict, business_date: st
 def apply_verified_original_price_absence(path: Path, *, items: list[dict],
         expected_base_commit_id: str, business_date: str, dry_run: bool = False) -> dict:
     """Only original_price may change; evidence/QA/base are checked atomically."""
-    with connect(Path(path)) as db:
+    path = Path(path)
+    batch_id = hashlib.sha256(
+        json.dumps([expected_base_commit_id, items], ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()
+    transaction = connect(path) if dry_run else write_transaction(
+        path, operation="price-correction", run_id=business_date, batch_id=batch_id, validate_replay=True,
+    )
+    with transaction as db:
+        if dry_run:
+            db.execute("BEGIN")
         role = db.execute("SELECT value FROM schema_metadata WHERE key='database_role'").fetchone()
         if not role or role[0] != "PRIMARY":
             raise ProductionDatabaseError("PRICE_CORRECTION_REQUIRES_PRIMARY")
-        db.execute("BEGIN IMMEDIATE")
         head = db.execute("SELECT c.commit_id,c.run_id,r.run_date,r.qa_state,r.dry_run FROM commit_batches c JOIN runs r ON r.run_id=c.run_id WHERE c.status='COMMITTED' ORDER BY c.committed_at DESC,c.commit_id DESC LIMIT 1").fetchone()
         if not head or head[2] != business_date or head[3] not in {"PASS", "PASS_PRESENCE_ONLY"} or head[4]:
             raise ProductionDatabaseError("PRICE_CORRECTION_PARENT_NOT_FORMAL")
@@ -67,7 +75,6 @@ def apply_verified_original_price_absence(path: Path, *, items: list[dict],
                 raise ProductionDatabaseError("PRICE_CORRECTION_ORIGINAL_CHANGED")
             pending.append(product)
         if not pending:
-            db.rollback()
             return {"status": "NOOP", "commit_id": head[0], "applied_fields": 0, "applied_skus": 0}
         if head[0] != expected_base_commit_id:
             raise ProductionDatabaseError("PRICE_CORRECTION_BASE_CHANGED")
@@ -77,7 +84,6 @@ def apply_verified_original_price_absence(path: Path, *, items: list[dict],
                    "qa_state": "PASS", "current_price_changed": False, "presence_changed": False}
         digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         if dry_run:
-            db.rollback()
             return {"status": "PREVIEW", "ready_fields": len(pending), "production_writes": 0, **payload}
         now = datetime.now(timezone.utc).isoformat()
         run_id = f"original_price_clear_{business_date.replace('-', '')}_{digest[:12]}"
@@ -95,6 +101,5 @@ def apply_verified_original_price_absence(path: Path, *, items: list[dict],
             raise ProductionDatabaseError("PRICE_CORRECTION_INTEGRITY_FAILED")
         db.execute("INSERT INTO export_sync(commit_id,status) VALUES(?,'PENDING')",(commit_id,))
         supersede_older_export_sync(db,commit_id)
-        db.commit()
         return {"status": "SUCCESS", "commit_id": commit_id, "run_id": run_id,
                 "applied_fields": len(pending), "applied_skus": len(pending), "price_history_events": 0}

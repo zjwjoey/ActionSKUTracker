@@ -128,6 +128,84 @@ def test_registry_recovery_is_scoped_idempotent_and_preserves_facts(tmp_path):
         retry_registry(cfg, **{**args, 'fact_commit_id': 'other'})
 
 
+def test_v5_collection_metrics_and_registry_retry_are_recoverable(tmp_path):
+    from test_database_integration import _cfg as db_cfg, _bundle
+    from action_tracker.data_quality.collection import evaluate_and_persist
+    from action_tracker.data_quality.repository import DataQualityRepository
+    from action_tracker.database.connection import bind_recovery_epoch, connect
+    from action_tracker.database.integration import commit_daily_bundle
+    from action_tracker.operations.registry import record_registry_status, retry_registry
+    from action_tracker.operations.storage_lifecycle import create_candidate
+    from action_tracker.operations.storage_v5_cli import inspect_epoch
+    from action_tracker.operations.storage_v5_epoch import Epoch
+
+    scope = tmp_path / "managed"
+    create_candidate(scope, protected_roots=[])
+    root = scope / "task"
+    root.mkdir()
+    epoch = Epoch(scope, root)
+    cfg = db_cfg(root, mode="SQLITE_PRIMARY")
+    cfg["storage"]["db_path"] = epoch.database
+    commit = commit_daily_bundle(cfg, _bundle(cfg, run_id="daily-r1"))
+    baseline = epoch.initialize(database_id="managed")
+    cfg["storage_v5"] = {"enabled": True, "mode": "isolated-candidate",
+                         "scope": str(scope), "workspace": str(root)}
+    payload = {"run_date": "2026-08-31", "qa_state": "PASS", "listing_unique": 1, "current_valid": 1}
+    with bind_recovery_epoch(epoch, task_id="daily-r2"):
+        first = evaluate_and_persist(epoch.database, "daily-r2", payload)
+        assert evaluate_and_persist(epoch.database, "daily-r2", payload).metrics_hash == first.metrics_hash
+    assert inspect_epoch(epoch)["journal_tip"]["sequence"] == 1
+    record_registry_status(cfg, source_run_id="daily-r1", fact_commit_id=commit, business_date="2026-08-30",
+                           result={"status": "FAILED", "error": "injected"})
+    args = dict(source_run_id="daily-r1", fact_commit_id=commit, business_date="2026-08-30")
+    assert retry_registry(cfg, **args)["status"] == "SUCCESS"
+    tip = inspect_epoch(epoch)
+    assert tip["baseline_id"] == baseline["baseline_id"]
+    assert tip["journal_tip"]["sequence"] > 1
+    assert retry_registry(cfg, **args)["recovery_result"] == "ALREADY_READY"
+    assert inspect_epoch(epoch)["journal_tip"] == tip["journal_tip"]
+    recovered = root / "restore-quality-registry.sqlite3"
+    assert epoch.restore(recovered, sequence=tip["journal_tip"]["sequence"])["foreign_keys"] == "PASS"
+    assert DataQualityRepository(recovered).get_metrics("daily-r2") == DataQualityRepository(epoch.database).get_metrics("daily-r2")
+    with connect(recovered) as restored, connect(epoch.database) as live:
+        for table in ("translation_source_versions", "translation_units", "translation_queue"):
+            sql = f"SELECT * FROM {table} ORDER BY rowid"
+            assert restored.execute(sql).fetchall() == live.execute(sql).fetchall()
+
+
+def test_v5_pending_export_failure_can_be_replayed(tmp_path, monkeypatch):
+    from action_tracker.database import integration
+    from action_tracker.database.connection import bind_recovery_epoch, connect
+    from action_tracker.database.production import CommitBundle, ProductionWriter
+    from action_tracker.operations.storage_lifecycle import create_candidate
+    from action_tracker.operations.storage_v5_epoch import Epoch
+
+    scope = tmp_path / "scope"
+    create_candidate(scope, protected_roots=[])
+    root = scope / "task"
+    root.mkdir()
+    epoch = Epoch(scope, root)
+    commit = ProductionWriter(epoch.database, role="PRIMARY").commit(
+        CommitBundle("seed", "2026-12-01", "PASS")
+    )
+    epoch.initialize(database_id="export-test")
+    cfg = {"project_root": root, "storage": {"mode": "SQLITE_PRIMARY", "db_path": epoch.database}}
+
+    def failed_projection(*_args):
+        raise OSError("isolated disk fixture")
+
+    monkeypatch.setattr(integration, "regenerate_compatibility_exports", failed_projection)
+    with bind_recovery_epoch(epoch, task_id="export-retry"):
+        assert integration.regenerate_pending_exports(cfg, commit_id=commit) == [
+            {"commit_id": commit, "status": "FAILED", "error": "OSError: isolated disk fixture"}
+        ]
+    target = root / "restore-export.sqlite3"
+    epoch.restore(target, sequence=1)
+    with connect(target) as restored:
+        row = restored.execute("SELECT status,error FROM export_sync WHERE commit_id=?", (commit,)).fetchone()
+    assert tuple(row) == ("FAILED", "OSError: isolated disk fixture")
+
+
 def test_registry_recovery_rejects_stale_source(tmp_path):
     from action_tracker.operations.registry import record_registry_status, retry_registry
     from action_tracker.database.connection import connect

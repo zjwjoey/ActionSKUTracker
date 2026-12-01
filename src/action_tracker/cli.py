@@ -339,11 +339,16 @@ def build_parser() -> argparse.ArgumentParser:
     task_action.add_argument("--complete", help="记录已登记文件的实际容量和Hash")
     st.add_argument("--source")
     st.add_argument("--expected-bytes", type=int)
+    from .operations.storage_v5_cli import register as register_storage_v5
+    register_storage_v5(sub)
     return p
 
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "storage-v5":
+        from .operations.storage_v5_cli import execute
+        return execute(args)
     if getattr(args, "data_root", ""):
         # Must be set before load_settings() so database_path() resolves the
         # explicit production data root rather than an empty worktree DB.
@@ -392,6 +397,27 @@ def main(argv=None) -> int:
     # Keep compatibility with small test/scheduler adapters that expose the
     # historical zero-argument loader when no profile was requested.
     cfg = load_settings(overlay_paths=profile_paths) if profile_paths else load_settings()
+    cli_recovery = None
+    if "storage_v5" in cfg:
+        from .database.integration import database_path
+        from .operations.storage_foundation import StorageError
+        from .operations.storage_v5_cli import configured_candidate, require_isolated_outputs
+        from .operations.storage_v5_epoch import RecoveryError
+
+        try:
+            cli_recovery = configured_candidate(cfg, database_path(cfg))
+            if cli_recovery:
+                require_isolated_outputs(cli_recovery, cfg)
+        except (StorageError, RecoveryError, OSError, ValueError) as exc:
+            print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+    if cli_recovery and (args.command in {
+        "init-baseline", "db-migrate-baseline", "db-promote-primary",
+        "db-repair-localization-regression", "dictionary-apply",
+    } or (args.command == "data-quality" and args.data_quality_command != "repair-status")):
+        print(json.dumps({"status": "BLOCKED", "reason": "V5_ADMIN_WRITE_PATH_REQUIRES_SEPARATE_REVIEW",
+                          "command": args.command}), file=sys.stderr)
+        return 2
     ensure_runtime_dirs(cfg)
     setup_logging(cfg["paths"]["logs"])
 
@@ -500,10 +526,16 @@ def main(argv=None) -> int:
         print(json.dumps(result, ensure_ascii=False))
         return 0
     if args.command == "image-sync":
+        from contextlib import nullcontext
+        from .database.connection import bind_recovery_epoch
         from .images.service import sync_formal_current
+        from .operations.storage_v5_epoch import RecoveryError
         try:
-            result = sync_formal_current(cfg, export_date=args.date, run_id=args.run_id)
-        except (ValueError, OSError) as exc:
+            task = f"image-sync-{args.date}-{args.run_id or 'current'}"
+            binding = bind_recovery_epoch(cli_recovery, task_id=task) if cli_recovery else nullcontext()
+            with binding:
+                result = sync_formal_current(cfg, export_date=args.date, run_id=args.run_id)
+        except (ValueError, RecoveryError, OSError) as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 2
         print(json.dumps(result, ensure_ascii=False))
@@ -560,12 +592,18 @@ def main(argv=None) -> int:
         print(json.dumps({"database": str(db_path), "commit_id": commit_id}, ensure_ascii=False))
         return 0
     if args.command == "sync-exports":
+        from contextlib import nullcontext
+        from .database.connection import bind_recovery_epoch
         from .database.integration import database_path, regenerate_pending_exports
         from .database.production import ProductionDatabaseError
+        from .operations.storage_v5_epoch import RecoveryError
         db_path = database_path(cfg)
         try:
-            result = regenerate_pending_exports(cfg, commit_id=args.commit_id)
-        except (ProductionDatabaseError, OSError) as exc:
+            task = f"export-sync-{args.commit_id or 'pending'}"
+            binding = bind_recovery_epoch(cli_recovery, task_id=task) if cli_recovery else nullcontext()
+            with binding:
+                result = regenerate_pending_exports(cfg, commit_id=args.commit_id)
+        except (ProductionDatabaseError, RecoveryError, OSError) as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 2
         print(json.dumps({"database": str(db_path), "results": result}, ensure_ascii=False))
@@ -869,17 +907,22 @@ def main(argv=None) -> int:
         except Exception as exc:
             print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), file=sys.stderr); return 2
     if args.command == "translation-worker":
+        from contextlib import nullcontext
+        from .database.connection import bind_recovery_epoch
         from .localization.runtime_builder import build_translation_runtime
         try:
             runtime = build_translation_runtime(cfg, allow_provider=bool(args.provider))
             if args.dry_run:
                 result = {"status": "PREVIEW_ONLY", "queue": runtime.registry.queue_status(), "production_writes": 0}
             else:
-                result = runtime.worker.process_once(
-                    limit=args.limit, worker_id=args.worker_id,
-                    run_id=getattr(args, "run_id", None),
-                    official_skus=getattr(args, "skus", None),
-                ).as_dict()
+                run_id = getattr(args, "run_id", None)
+                task = f"translation-worker-{args.worker_id}-{run_id or 'pending'}"
+                binding = bind_recovery_epoch(cli_recovery, task_id=task) if cli_recovery else nullcontext()
+                with binding:
+                    result = runtime.worker.process_once(
+                        limit=args.limit, worker_id=args.worker_id, run_id=run_id,
+                        official_skus=getattr(args, "skus", None),
+                    ).as_dict()
             print(json.dumps(result, ensure_ascii=False)); return 0
         except Exception as exc:
             print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), file=sys.stderr); return 2
@@ -1067,6 +1110,10 @@ def main(argv=None) -> int:
                 print(json.dumps({"error": str(exc), "decision": result}, ensure_ascii=False), file=sys.stderr); return 2
         print(json.dumps(result, ensure_ascii=False)); return 0
     if args.command in {"localization-apply", "translation-apply"}:
+        from contextlib import nullcontext
+        from .database.connection import bind_recovery_epoch
+        from .operations.storage_v5_cli import shared_baseline
+
         try:
             if getattr(args, "from_registry", False):
                 if not args.base_commit_id:
@@ -1084,14 +1131,24 @@ def main(argv=None) -> int:
                     enabled = bool((cfg.get("knowledge") or {}).get("production_apply_enabled")) and bool((cfg.get("localization") or {}).get("production_apply_enabled"))
                     if not enabled:
                         raise PermissionError("LOCALIZATION_PRODUCTION_APPLY_DISABLED")
-                    staged = store.stage_approved_registry_patches(expected_base_commit_id=args.base_commit_id, actor=args.actor)
-                    applied = apply_approved_localization_patches(db_path, patch_ids=staged["patch_ids"], expected_base_commit_id=args.base_commit_id, actor="service:translation-apply", run_id=args.run_id or "translation_registry_apply") if staged["patch_ids"] else {"status": "NOOP", "applied_fields": 0}
+                    task_id = f"registry-apply-{args.run_id or args.base_commit_id}"
+                    binding = bind_recovery_epoch(cli_recovery, task_id=task_id) if cli_recovery else nullcontext()
+                    with binding:
+                        if cli_recovery:
+                            shared_baseline(cli_recovery)
+                        staged = store.stage_approved_registry_patches(expected_base_commit_id=args.base_commit_id, actor=args.actor)
+                        applied = apply_approved_localization_patches(db_path, patch_ids=staged["patch_ids"], expected_base_commit_id=args.base_commit_id, actor="service:translation-apply", run_id=args.run_id or "translation_registry_apply") if staged["patch_ids"] else {"status": "NOOP", "applied_fields": 0}
                     result = {"staged": staged, "applied": applied, "production_writes": True}
             else:
                 if not args.run_id:
                     raise ValueError("RUN_ID_REQUIRED")
                 from .localization.service import apply_from_audit
-                result = apply_from_audit(cfg, run_id=args.run_id, commit=bool(args.commit and not args.dry_run))
+                commit = bool(args.commit and not args.dry_run)
+                binding = bind_recovery_epoch(cli_recovery, task_id=f"audit-apply-{args.run_id}") if cli_recovery and commit else nullcontext()
+                with binding:
+                    if cli_recovery and commit:
+                        shared_baseline(cli_recovery)
+                    result = apply_from_audit(cfg, run_id=args.run_id, commit=commit)
         except Exception as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 2
@@ -1132,6 +1189,8 @@ def main(argv=None) -> int:
         print(json.dumps(result.as_dict(), ensure_ascii=False) if args.json else format_master_quality(result))
         return 0 if result.release_ready else 3
     if args.command == "collection-quality":
+        from contextlib import nullcontext
+        from .database.connection import bind_recovery_epoch
         from .database.integration import database_path
         from .data_quality.collection import load_run_payload, evaluate_and_persist, format_collection_quality, load_collection_thresholds
         from .data_quality.repository import DataQualityRepository
@@ -1144,7 +1203,9 @@ def main(argv=None) -> int:
                 raise ValueError("COLLECTION_RUN_ID_REQUIRED")
             dq_path = Path(cfg["project_root"]) / "config" / "data_quality.yaml"
             thresholds = load_collection_thresholds(dq_path)
-            result = evaluate_and_persist(path, args.run_id, load_run_payload(path, args.run_id), config=thresholds)
+            binding = bind_recovery_epoch(cli_recovery, task_id=f"collection-quality-{args.run_id}") if cli_recovery else nullcontext()
+            with binding:
+                result = evaluate_and_persist(path, args.run_id, load_run_payload(path, args.run_id), config=thresholds)
         except Exception as exc:
             print(json.dumps({"error": f"{type(exc).__name__}:{exc}"}, ensure_ascii=False), file=sys.stderr); return 2
         print(json.dumps(result.as_dict(), ensure_ascii=False, default=str) if args.json else format_collection_quality(result))

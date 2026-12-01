@@ -1,0 +1,11 @@
+# Explicit isolated-candidate profile. Defaults leave routing disabled.
+# Replace both paths with directories registered by storage-foundation task-workspace.
+# Point the existing SQLite configuration at <workspace>/working.sqlite3.
+# The existing project_root and all runtime paths must be inside scope.
+storage_v5:
+  enabled: false
+  mode: isolated-candidate
+  scope: F:/ai文件/CodexStorage/work/ActionV5Candidate
+  workspace: F:/ai文件/CodexStorage/work/ActionV5Candidate/task-REPLACE
+  limit_bytes: 10000000000
+  transaction_reservation_bytes: 67108864

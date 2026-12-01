@@ -216,3 +216,53 @@ def test_full_normal_registry_still_rejects_an_extra_current_identity(tmp_path):
         db.execute("INSERT INTO products(canonical_id,official_sku,name_es,status) VALUES('ACT9999999','9999999','Unrelated','CURRENT')")
     with pytest.raises(ValueError, match='CURRENT_SKU_SET_CHANGED'):
         committed_registry_records(cfg, **kwargs)
+def test_v5_registry_ingest_batches_resume_and_restore_memory(tmp_path):
+    from action_tracker.database.connection import bind_recovery_epoch, connect
+    from action_tracker.database.production import CommitBundle, ProductionWriter
+    from action_tracker.localization.registry.repository import LocalizationRegistry
+    from action_tracker.operations.storage_lifecycle import create_candidate
+    from action_tracker.operations.storage_v5_epoch import Epoch, head
+
+    scope = tmp_path / "scope"
+    create_candidate(scope, protected_roots=[])
+    root = scope / "registry"
+    root.mkdir()
+    epoch = Epoch(scope, root)
+    rows = tuple({"sku": str(1000 + n), "name_es": f"sample {n}"} for n in range(130))
+    writer = ProductionWriter(epoch.database, role="PRIMARY")
+    business_commit = writer.commit(CommitBundle("fixture", "2026-12-01", "PASS", current_products=rows))
+    epoch.initialize(database_id="v5-registry")
+    registry = LocalizationRegistry(epoch.database, role="PRIMARY")
+    with bind_recovery_epoch(epoch, task_id="registry-chunks"):
+        counts = registry.ingest_records(rows, source_run_id="fixture",
+                                         observed_at="2026-12-01T00:00:00+00:00")
+        assert registry.ingest_records(rows, source_run_id="fixture",
+                                       observed_at="2026-12-01T00:00:00+00:00") == counts
+        assert counts["source_versions"] == counts["queue_insert_attempts"] == 130
+        memory = registry.add_tm("sample", "样品", approval_status="APPROVED")
+        assert registry.add_tm("sample", "样品", approval_status="APPROVED") == memory
+        with connect(epoch.database) as db:
+            unit = db.execute("SELECT unit_id FROM translation_units ORDER BY unit_id LIMIT 1").fetchone()[0]
+        call_inputs = {"provider": "fixture", "model": "fixture", "request_hash": "req",
+                       "response_hash": "res", "source_hash": "source", "status": "COMPLETED"}
+        call = registry.record_provider_call(**call_inputs)
+        assert registry.record_provider_call(**call_inputs) == call
+        revision_inputs = {"unit_id": unit, "target_text": "样品", "provider": "fixture", "model": "fixture",
+                           "request_hash": "req", "response_hash": "res", "provider_call_id": call,
+                           "qa_status": "PASS"}
+        revision = registry.record_revision(**revision_inputs)
+        assert registry.record_revision(**revision_inputs) == revision
+        assert registry.approve_revision(revision, actor="human:fixture")
+        assert registry.approve_revision(revision, actor="human:fixture")
+        claimed, = registry.claim_queue(limit=1, worker_id="fixture-worker")
+        assert registry.complete_queue(claimed["queue_id"])
+        assert not registry.complete_queue(claimed["queue_id"])
+    with connect(epoch.database) as db:
+        assert head(db)["sequence"] == 8
+        assert head(db)["business_commit"] == business_commit
+    restored = root / "restore-registry.sqlite3"
+    assert epoch.restore(restored, sequence=8)["status"] == "PASS"
+    with connect(restored) as db:
+        assert db.execute("SELECT COUNT(*) FROM translation_queue").fetchone()[0] == 130
+        assert db.execute("SELECT target_text FROM translation_memory_entries WHERE tm_id=?", (memory,)).fetchone()[0] == "样品"
+        assert db.execute("SELECT review_status FROM translation_revisions WHERE revision_id=?", (revision,)).fetchone()[0] == "APPROVED"

@@ -1,6 +1,6 @@
 from __future__ import annotations
 from pathlib import Path
-from .connection import connect
+from .connection import connect, recovery_managed
 
 DDL = '''
 CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -584,9 +584,11 @@ def migrate_v2(path, *, role: str = "SHADOW"):
     # never silently change the role of an existing V2 database.  Promotion is
     # an explicit operation handled by ``promote_database_role``.
     existing_role = None
+    managed = False
     if Path(path).exists():
         try:
             with connect(path) as existing:
+                managed = recovery_managed(existing)
                 existing_role = existing.execute(
                     "SELECT value FROM schema_metadata WHERE key='database_role'"
                 ).fetchone()
@@ -594,6 +596,10 @@ def migrate_v2(path, *, role: str = "SHADOW"):
             existing_role = None
     if existing_role and str(existing_role[0]) != role:
         raise ValueError("DB_ROLE_MISMATCH_REQUIRES_EXPLICIT_CUTOVER")
+    if managed:
+        if not existing_role:
+            raise ValueError("RECOVERY_MANAGED_ROLE_MISSING")
+        return
     migrate(path)
     with connect(path) as db:
         # Capture the fact-version table that existed before this migration.

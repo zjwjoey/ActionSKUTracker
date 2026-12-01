@@ -3,7 +3,7 @@ from __future__ import annotations
 """Additive schema for Data Quality & Integrity V1."""
 
 from pathlib import Path
-from ..database.connection import connect
+from ..database.connection import connect, recovery_managed
 from ..database.schema import migrate_v2
 
 
@@ -92,31 +92,39 @@ CREATE TABLE IF NOT EXISTS repair_candidates (
 CREATE INDEX IF NOT EXISTS idx_repair_candidate_status ON repair_candidates(candidate_status,repair_batch_id);
 """
 
+ADDITIVE_COLUMNS = (
+    ("collection_quality_metrics", "observation_date", "TEXT"),
+    ("repair_candidates", "repair_action", "TEXT NOT NULL DEFAULT 'NO_AUTOMATIC_REPAIR'"),
+    ("repair_candidates", "applied_by", "TEXT"),
+    ("repair_candidates", "applied_at", "TEXT"),
+    ("repair_candidates", "verified_by", "TEXT"),
+    ("repair_candidates", "verified_at", "TEXT"),
+)
+
 
 def ensure_data_quality_schema(path: Path, *, role: str = "SHADOW") -> None:
     """Create only additive V1 tables.  Existing facts are never rewritten."""
     path = Path(path)
     if path.exists():
-        try:
-            with connect(path) as db:
+        with connect(path) as db:
+            if recovery_managed(db):
+                tables = {row[0] for row in db.execute("SELECT name FROM main.sqlite_schema WHERE type='table'")}
+                if not {"data_quality_issues", "collection_quality_metrics", "repair_batches",
+                        "repair_candidates"}.issubset(tables) or any(
+                            column not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                            for table, column, _ in ADDITIVE_COLUMNS):
+                    raise ValueError("V5_DATA_QUALITY_SCHEMA_REQUIRES_NEW_EPOCH")
+                return
+            if db.execute("SELECT 1 FROM main.sqlite_schema WHERE name='schema_metadata'").fetchone():
                 existing = db.execute("SELECT value FROM schema_metadata WHERE key='database_role'").fetchone()
-            if existing:
-                role = str(existing[0])
-        except Exception:
-            pass
+                if existing:
+                    role = str(existing[0])
     migrate_v2(path, role=role)
     with connect(path) as db:
         db.executescript(DATA_QUALITY_DDL)
         # Additive closure fields.  Existing V1 databases remain readable and
         # no product facts are rewritten by this migration.
-        for table, column, definition in (
-            ("collection_quality_metrics", "observation_date", "TEXT"),
-            ("repair_candidates", "repair_action", "TEXT NOT NULL DEFAULT 'NO_AUTOMATIC_REPAIR'"),
-            ("repair_candidates", "applied_by", "TEXT"),
-            ("repair_candidates", "applied_at", "TEXT"),
-            ("repair_candidates", "verified_by", "TEXT"),
-            ("repair_candidates", "verified_at", "TEXT"),
-        ):
+        for table, column, definition in ADDITIVE_COLUMNS:
             try:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
             except Exception as exc:

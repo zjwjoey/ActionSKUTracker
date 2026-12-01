@@ -23,6 +23,4 @@ def new_context(root: Path, *, business_date: str | None = None, run_id: str | N
 
 
 def run_directory(root: Path, context: WorkflowContext) -> Path:
-    path = Path(root) / context.business_date / context.workflow_run_id
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return Path(root) / context.business_date / context.workflow_run_id

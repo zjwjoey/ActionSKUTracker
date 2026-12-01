@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+from itertools import islice
 import json
 import sqlite3
 import uuid
@@ -7,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from ...database.connection import connect
+from ...database.connection import active_recovery_epoch, active_recovery_task_id, connect, write_transaction
 from ...database.schema import migrate_v2
 from ..hashes import SOURCE_HASH_CONTRACT_VERSION, canonical_json, value_hash
 from ..memory.repository import normalize_memory_source
@@ -33,7 +35,7 @@ class LocalizationRegistry:
 
     def _read_connection(self) -> sqlite3.Connection:
         if self._read_conn is None:
-            self._read_conn = sqlite3.connect(self.path, timeout=10)
+            self._read_conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
             self._read_conn.row_factory = sqlite3.Row
             self._read_conn.execute("PRAGMA query_only = ON")
         return self._read_conn
@@ -43,89 +45,115 @@ class LocalizationRegistry:
             self._read_conn.close()
             self._read_conn = None
 
+    def _operation_identifier(self, operation: str, *identity) -> str:
+        task_id = active_recovery_task_id(self.path)
+        if task_id is None:
+            return str(uuid.uuid4())
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, canonical_json(
+            {"task_id": task_id, "operation": operation, "identity": identity}
+        )))
+
     def register_source(self, official_sku: str, fields: Mapping[str, Any], source_hash: str, *, observed_at: str, source_run_id: str | None = None, hash_contract_version: str = SOURCE_HASH_CONTRACT_VERSION, raw_fields: Mapping[str, Any] | None = None, normalized_fields: Mapping[str, Any] | None = None, source_quality_status: str = "UNKNOWN") -> str:
+        batch_id = value_hash(canonical_json([official_sku, source_hash, hash_contract_version]))
+        with write_transaction(self.path, operation="registry-source", run_id=source_run_id or official_sku,
+                               batch_id=batch_id, validate_replay=True) as db:
+            return self._register_source(db, official_sku, fields, source_hash, observed_at=observed_at,
+                                         source_run_id=source_run_id, hash_contract_version=hash_contract_version,
+                                         raw_fields=raw_fields, normalized_fields=normalized_fields,
+                                         source_quality_status=source_quality_status)
+
+    def _register_source(self, db, official_sku: str, fields: Mapping[str, Any], source_hash: str, *, observed_at: str, source_run_id: str | None = None, hash_contract_version: str = SOURCE_HASH_CONTRACT_VERSION, raw_fields: Mapping[str, Any] | None = None, normalized_fields: Mapping[str, Any] | None = None, source_quality_status: str = "UNKNOWN") -> str:
         source_id = str(uuid.uuid4())
         payload = canonical_json(dict(fields))
         raw_payload = canonical_json(dict(raw_fields)) if raw_fields is not None else None
         normalized_payload = canonical_json(dict(normalized_fields or fields))
         raw_hash = value_hash(raw_payload) if raw_payload is not None else None
         normalized_hash = value_hash(normalized_payload)
-        with connect(self.path) as db:
-            row = db.execute("SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_hash=? AND hash_contract_version=?", (official_sku, source_hash, hash_contract_version)).fetchone()
-            if row:
-                return str(row[0])
-            # Freshness is field-level.  A changed spec must not invalidate an
-            # already approved name/category translation.  Capture the latest
-            # prior unit/revision per field before inserting the immutable new
-            # source version, then stale only fields whose source_text_hash
-            # actually changed.
-            prior_rows = db.execute("""SELECT u.field_name,u.source_text_hash,u.current_revision_id,
-                    r.target_text,r.target_hash,r.provider,r.model,r.request_hash,r.response_hash,
-                    r.provider_call_id,r.provenance_json,r.request_id,r.policy_version,
-                    r.terminology_version,r.tm_version,r.repair_reason,r.qa_status,
-                    r.canonical_qa_status,r.review_status,r.approved_by,r.approved_at
-                FROM translation_units u
-                JOIN translation_source_versions s ON s.source_version_id=u.source_version_id
-                LEFT JOIN translation_revisions r ON r.revision_id=u.current_revision_id
-                WHERE s.official_sku=?
-                  AND s.source_version_id=(SELECT source_version_id FROM translation_source_versions
-                    WHERE official_sku=? ORDER BY created_at DESC LIMIT 1)""", (official_sku, official_sku)).fetchall()
-            prior_by_field = {str(row[0]): row for row in prior_rows}
-            db.execute("INSERT INTO translation_source_versions(source_version_id,official_sku,source_hash,hash_contract_version,source_fields_json,raw_fact_hash,normalized_fact_hash,raw_fact_json,normalized_fact_json,source_quality_status,observed_at,source_run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (source_id, official_sku, source_hash, hash_contract_version, payload, raw_hash, normalized_hash, raw_payload, normalized_payload, source_quality_status, observed_at, source_run_id, _now()))
-            for field_name, value in fields.items():
-                if value is None:
-                    continue
-                unit_id = str(uuid.uuid4())
-                text = str(value)
-                field_key = str(field_name)
-                text_hash = value_hash(text)
-                prior = prior_by_field.get(field_key)
-                reusable = bool(prior and str(prior[1]) == text_hash and prior[3] is not None
-                                and str(prior[16] or "").upper() == "PASS"
-                                and str(prior[17] or "NOT_RUN").upper() in {"PASS", "NOT_REQUIRED"}
-                                and str(prior[18] or "").upper() in {"APPROVED", "HUMAN_REVIEWED", "LOCKED"})
-                db.execute("INSERT INTO translation_units(unit_id,source_version_id,field_name,source_text,source_text_hash,target_language,status,current_revision_id,freshness_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (unit_id, source_id, field_key, text, text_hash, "zh", "APPROVED" if reusable else "PENDING", None, "FRESH", _now(), _now()))
-                if reusable:
-                    revision_id = str(uuid.uuid4())
-                    db.execute("""INSERT INTO translation_revisions(
-                        revision_id,unit_id,revision,target_text,target_hash,provider,model,
-                        request_hash,response_hash,provider_call_id,provenance_json,request_id,
-                        policy_version,terminology_version,tm_version,source_hash,parent_revision_id,
-                        repair_reason,qa_status,canonical_qa_status,review_status,approved_by,
-                        approved_at,created_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
-                        revision_id, unit_id, 1, prior[3], prior[4], prior[5], prior[6], prior[7],
-                        prior[8], prior[9], prior[10], prior[11], prior[12], prior[13], prior[14],
-                        source_hash, str(prior[2]) if prior[2] else None,
-                        "FIELD_SOURCE_UNCHANGED_REUSE", prior[16], prior[17], prior[18],
-                        prior[19], prior[20], _now()))
-                    db.execute("UPDATE translation_units SET current_revision_id=? WHERE unit_id=?", (revision_id, unit_id))
-                    db.execute("INSERT INTO translation_revision_events(event_id,revision_id,event_type,actor,evidence_json,occurred_at) VALUES(?,?,?,?,?,?)", (str(uuid.uuid4()), revision_id, "REUSED", "system:field-freshness", json.dumps({"source_hash": source_hash, "field_name": field_key, "parent_revision_id": prior[2], "qa_status": prior[16], "canonical_qa_status": prior[17]}, ensure_ascii=False, sort_keys=True), _now()))
+        row = db.execute("SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_hash=? AND hash_contract_version=?", (official_sku, source_hash, hash_contract_version)).fetchone()
+        if row:
+            return str(row[0])
+        # Freshness is field-level.  A changed spec must not invalidate an
+        # already approved name/category translation.  Capture the latest
+        # prior unit/revision per field before inserting the immutable new
+        # source version, then stale only fields whose source_text_hash
+        # actually changed.
+        prior_rows = db.execute("""SELECT u.field_name,u.source_text_hash,u.current_revision_id,
+                r.target_text,r.target_hash,r.provider,r.model,r.request_hash,r.response_hash,
+                r.provider_call_id,r.provenance_json,r.request_id,r.policy_version,
+                r.terminology_version,r.tm_version,r.repair_reason,r.qa_status,
+                r.canonical_qa_status,r.review_status,r.approved_by,r.approved_at
+            FROM translation_units u
+            JOIN translation_source_versions s ON s.source_version_id=u.source_version_id
+            LEFT JOIN translation_revisions r ON r.revision_id=u.current_revision_id
+            WHERE s.official_sku=?
+              AND s.source_version_id=(SELECT source_version_id FROM translation_source_versions
+                WHERE official_sku=? ORDER BY created_at DESC LIMIT 1)""", (official_sku, official_sku)).fetchall()
+        prior_by_field = {str(row[0]): row for row in prior_rows}
+        db.execute("INSERT INTO translation_source_versions(source_version_id,official_sku,source_hash,hash_contract_version,source_fields_json,raw_fact_hash,normalized_fact_hash,raw_fact_json,normalized_fact_json,source_quality_status,observed_at,source_run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (source_id, official_sku, source_hash, hash_contract_version, payload, raw_hash, normalized_hash, raw_payload, normalized_payload, source_quality_status, observed_at, source_run_id, _now()))
+        for field_name, value in fields.items():
+            if value is None:
+                continue
+            unit_id = str(uuid.uuid4())
+            text = str(value)
+            field_key = str(field_name)
+            text_hash = value_hash(text)
+            prior = prior_by_field.get(field_key)
+            reusable = bool(prior and str(prior[1]) == text_hash and prior[3] is not None
+                            and str(prior[16] or "").upper() == "PASS"
+                            and str(prior[17] or "NOT_RUN").upper() in {"PASS", "NOT_REQUIRED"}
+                            and str(prior[18] or "").upper() in {"APPROVED", "HUMAN_REVIEWED", "LOCKED"})
+            db.execute("INSERT INTO translation_units(unit_id,source_version_id,field_name,source_text,source_text_hash,target_language,status,current_revision_id,freshness_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (unit_id, source_id, field_key, text, text_hash, "zh", "APPROVED" if reusable else "PENDING", None, "FRESH", _now(), _now()))
+            if reusable:
+                revision_id = str(uuid.uuid4())
+                db.execute("""INSERT INTO translation_revisions(
+                    revision_id,unit_id,revision,target_text,target_hash,provider,model,
+                    request_hash,response_hash,provider_call_id,provenance_json,request_id,
+                    policy_version,terminology_version,tm_version,source_hash,parent_revision_id,
+                    repair_reason,qa_status,canonical_qa_status,review_status,approved_by,
+                    approved_at,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                    revision_id, unit_id, 1, prior[3], prior[4], prior[5], prior[6], prior[7],
+                    prior[8], prior[9], prior[10], prior[11], prior[12], prior[13], prior[14],
+                    source_hash, str(prior[2]) if prior[2] else None,
+                    "FIELD_SOURCE_UNCHANGED_REUSE", prior[16], prior[17], prior[18],
+                    prior[19], prior[20], _now()))
+                db.execute("UPDATE translation_units SET current_revision_id=? WHERE unit_id=?", (revision_id, unit_id))
+                db.execute("INSERT INTO translation_revision_events(event_id,revision_id,event_type,actor,evidence_json,occurred_at) VALUES(?,?,?,?,?,?)", (str(uuid.uuid4()), revision_id, "REUSED", "system:field-freshness", json.dumps({"source_hash": source_hash, "field_name": field_key, "parent_revision_id": prior[2], "qa_status": prior[16], "canonical_qa_status": prior[17]}, ensure_ascii=False, sort_keys=True), _now()))
 
-            # Mark only changed fields stale across prior source versions.
-            for field_key, prior in prior_by_field.items():
-                new_value = fields.get(field_key)
-                new_hash = value_hash(str(new_value)) if new_value is not None else None
-                if new_hash == str(prior[1]):
-                    continue
-                db.execute("""UPDATE translation_units SET freshness_status='STALE',status='STALE',updated_at=?
-                    WHERE field_name=? AND source_version_id IN
-                    (SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_version_id<>?)""", (_now(), field_key, official_sku, source_id))
-                db.execute("""UPDATE translation_revisions SET review_status='STALE'
-                    WHERE unit_id IN (SELECT unit_id FROM translation_units WHERE field_name=?
-                        AND source_version_id IN (SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_version_id<>?))
-                      AND review_status IN ('APPROVED','HUMAN_REVIEWED','LOCKED')""", (field_key, official_sku, source_id))
+        # Mark only changed fields stale across prior source versions.
+        for field_key, prior in prior_by_field.items():
+            new_value = fields.get(field_key)
+            new_hash = value_hash(str(new_value)) if new_value is not None else None
+            if new_hash == str(prior[1]):
+                continue
+            db.execute("""UPDATE translation_units SET freshness_status='STALE',status='STALE',updated_at=?
+                WHERE field_name=? AND source_version_id IN
+                (SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_version_id<>?)""", (_now(), field_key, official_sku, source_id))
+            db.execute("""UPDATE translation_revisions SET review_status='STALE'
+                WHERE unit_id IN (SELECT unit_id FROM translation_units WHERE field_name=?
+                    AND source_version_id IN (SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_version_id<>?))
+                  AND review_status IN ('APPROVED','HUMAN_REVIEWED','LOCKED')""", (field_key, official_sku, source_id))
         return source_id
 
     def record_provider_call(self, *, provider: str, model: str, request_hash: str, response_hash: str | None, source_hash: str, status: str, usage: Mapping[str, Any] | None = None, error_code: str | None = None, request_id: str | None = None, latency_ms: int | None = None, retry_count: int = 0, cost_estimate: float | None = None, artifact_ref: str | None = None) -> str:
-        call_id = str(uuid.uuid4())
-        with connect(self.path) as db:
+        call_id = self._operation_identifier(
+            "record_provider_call", provider, model, request_hash, response_hash, source_hash, status, usage, error_code, request_id, latency_ms, retry_count, cost_estimate, artifact_ref,
+        )
+        with write_transaction(self.path, operation="record_provider_call", run_id="translation_provider_calls",
+                               batch_id=call_id, validate_replay=True) as db:
+            if db.execute("SELECT 1 FROM translation_provider_calls WHERE call_id=?", (call_id,)).fetchone():
+                return call_id
             db.execute("INSERT INTO translation_provider_calls(call_id,provider,model,request_hash,response_hash,source_hash,status,usage_json,request_id,latency_ms,retry_count,cost_estimate,artifact_ref,error_code,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (call_id, provider, model, request_hash, response_hash, source_hash, status, json.dumps(dict(usage or {}), ensure_ascii=False, sort_keys=True), request_id, latency_ms, retry_count, cost_estimate, artifact_ref, error_code, _now()))
         return call_id
 
     def record_revision(self, *, unit_id: str, target_text: str, provider: str, model: str, request_hash: str, response_hash: str, qa_status: str = "PENDING", canonical_qa_status: str = "NOT_REQUIRED", review_status: str = "PENDING", request_id: str | None = None, policy_version: str | None = None, terminology_version: str | None = None, tm_version: str | None = None, source_hash: str | None = None, parent_revision_id: str | None = None, repair_reason: str | None = None, provider_call_id: str | None = None, provenance: Mapping[str, Any] | None = None) -> str:
-        revision_id = str(uuid.uuid4())
-        with connect(self.path) as db:
+        revision_id = self._operation_identifier(
+            "record_revision", unit_id, target_text, provider, model, request_hash, response_hash, qa_status, canonical_qa_status, review_status, request_id, policy_version, terminology_version, tm_version, source_hash, parent_revision_id, repair_reason, provider_call_id, provenance,
+        )
+        with write_transaction(self.path, operation="record_revision", run_id="translation_revisions",
+                               batch_id=revision_id, validate_replay=True) as db:
+            if db.execute("SELECT 1 FROM translation_revisions WHERE revision_id=?", (revision_id,)).fetchone():
+                return revision_id
             row = db.execute("SELECT COALESCE(MAX(revision),0) FROM translation_revisions WHERE unit_id=?", (unit_id,)).fetchone()
             revision = int(row[0]) + 1
             provenance_payload = dict(provenance or {})
@@ -170,14 +198,31 @@ class LocalizationRegistry:
         )
 
     def record_finding(self, revision_id: str, *, rule_id: str, severity: str, evidence: Mapping[str, Any], status: str = "OPEN", field_name: str | None = None, qa_layer: str = "FACT", blocking: bool = True) -> str:
-        finding_id = str(uuid.uuid4())
-        with connect(self.path) as db:
+        finding_id = self._operation_identifier(
+            "record_finding", revision_id, rule_id, severity, evidence, status, field_name, qa_layer, blocking,
+        )
+        with write_transaction(self.path, operation="record_finding", run_id="translation_qa_findings",
+                               batch_id=finding_id, validate_replay=True) as db:
+            if db.execute("SELECT 1 FROM translation_qa_findings WHERE finding_id=?", (finding_id,)).fetchone():
+                return finding_id
             db.execute("INSERT INTO translation_qa_findings(finding_id,revision_id,rule_id,severity,field_name,qa_layer,blocking,status,evidence_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (finding_id, revision_id, rule_id, severity, field_name, qa_layer, int(bool(blocking)), status, json.dumps(dict(evidence), ensure_ascii=False, sort_keys=True, default=str), _now()))
         return finding_id
 
+    @staticmethod
+    def _insert_revision_event(db, event_id, revision_id, event_type, actor, evidence=None):
+        db.execute(
+            "INSERT INTO translation_revision_events(event_id,revision_id,event_type,actor,evidence_json,occurred_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (event_id, revision_id, event_type, actor,
+             json.dumps(dict(evidence or {}), ensure_ascii=False, sort_keys=True, default=str), _now()),
+        )
+
     def _revision_event(self, revision_id: str, event_type: str, actor: str, evidence: Mapping[str, Any] | None = None) -> None:
-        with connect(self.path) as db:
-            db.execute("INSERT INTO translation_revision_events(event_id,revision_id,event_type,actor,evidence_json,occurred_at) VALUES(?,?,?,?,?,?)", (str(uuid.uuid4()), revision_id, event_type, actor, json.dumps(dict(evidence or {}), ensure_ascii=False, sort_keys=True, default=str), _now()))
+        event_id = self._operation_identifier("revision-event", revision_id, event_type, actor, evidence)
+        with write_transaction(self.path, operation="revision-event", run_id=revision_id,
+                               batch_id=event_id, validate_replay=True) as db:
+            if not db.execute("SELECT 1 FROM translation_revision_events WHERE event_id=?", (event_id,)).fetchone():
+                self._insert_revision_event(db, event_id, revision_id, event_type, actor, evidence)
 
     def record_policy_decision(self, revision_id: str, *, decision: str, policy_id: str,
                                policy_version: str, evidence: Mapping[str, Any] | None = None) -> None:
@@ -195,19 +240,24 @@ class LocalizationRegistry:
                 row = db.execute("SELECT value FROM schema_metadata WHERE key='auto_approval_enabled'").fetchone()
             if not row or str(row[0]).lower() not in {"1", "true", "yes"}:
                 raise ValueError("AUTO_APPROVAL_DISABLED")
-        with connect(self.path) as db:
+        event_type = "AUTO_APPROVED" if auto else "APPROVED"
+        event_id = self._operation_identifier("approve-revision", revision_id, actor, auto)
+        with write_transaction(self.path, operation="approve-revision", run_id=revision_id,
+                               batch_id=event_id, validate_replay=True) as db:
             row = db.execute("SELECT qa_status,canonical_qa_status,review_status FROM translation_revisions WHERE revision_id=?", (revision_id,)).fetchone()
             if not row or str(row[0]).upper() != "PASS" or str(row[1] or "NOT_RUN").upper() not in {"PASS", "NOT_REQUIRED"}:
                 return False
             blockers = db.execute("SELECT COUNT(*) FROM translation_qa_findings WHERE revision_id=? AND status='OPEN' AND severity IN ('BLOCKER','ERROR','HIGH')", (revision_id,)).fetchone()[0]
             if blockers:
                 return False
+            if db.execute("SELECT 1 FROM translation_revision_events WHERE event_id=?", (event_id,)).fetchone():
+                return row[2] == "APPROVED"
             approved_at = _now()
             cur = db.execute("UPDATE translation_revisions SET review_status='APPROVED',approved_by=?,approved_at=? WHERE revision_id=? AND review_status NOT IN ('REJECTED','SUPERSEDED','STALE')", (actor, approved_at, revision_id))
             if cur.rowcount != 1:
                 return False
             db.execute("UPDATE translation_units SET status='APPROVED',updated_at=? WHERE current_revision_id=?", (approved_at, revision_id))
-        self._revision_event(revision_id, "AUTO_APPROVED" if auto else "APPROVED", actor)
+            self._insert_revision_event(db, event_id, revision_id, event_type, actor)
         return True
 
     def restore_unit_freshness_delegated(self, revision_id: str, *, actor: str, grant: Mapping[str, Any]) -> dict[str, Any]:
@@ -215,7 +265,9 @@ class LocalizationRegistry:
         from ..delegated_approval import CURRENT_VERSION, validate_delegated_revision
         if grant.get("contract") != CURRENT_VERSION:
             raise PermissionError("DELEGATION_CURRENT_SCOPE_REQUIRED")
-        with connect(self.path) as db:
+        event_id = self._operation_identifier("restore_unit_freshness_delegated", revision_id, actor, grant)
+        with write_transaction(self.path, operation="restore_unit_freshness_delegated", run_id=revision_id,
+                               batch_id=event_id, validate_replay=True) as db:
             evidence = validate_delegated_revision(db, grant, actor=actor, revision_id=revision_id,
                 require_approved=False, allow_stale_unit=True)
             fresh = db.execute("SELECT freshness_status FROM translation_units WHERE current_revision_id=?", (revision_id,)).fetchone()
@@ -223,14 +275,15 @@ class LocalizationRegistry:
                 return {"status": "ALREADY_FRESH"}
             db.execute("UPDATE translation_units SET freshness_status='FRESH',updated_at=? WHERE current_revision_id=?",
                        (_now(), revision_id))
-        self._revision_event(revision_id, "OWNER_DELEGATED_FRESHNESS_REBOUND", actor, evidence)
+            self._insert_revision_event(db, event_id, revision_id, "OWNER_DELEGATED_FRESHNESS_REBOUND", actor, evidence)
         return {"status": "FRESH"}
 
     def approve_revision_delegated(self, revision_id: str, *, actor: str, grant: Mapping[str, Any]) -> dict[str, Any]:
         """Approve one reviewed revision under its explicit Owner scope."""
         from ..delegated_approval import validate_delegated_revision
-        with connect(self.path) as db:
-            db.execute("BEGIN IMMEDIATE")
+        batch_id = self._operation_identifier("delegated-approval", revision_id, actor, grant)
+        with write_transaction(self.path, operation="delegated-approval", run_id=revision_id,
+                               batch_id=batch_id, validate_replay=True) as db:
             evidence = validate_delegated_revision(db, grant, actor=actor, revision_id=revision_id, require_approved=False)
             previous = db.execute("SELECT review_status,approved_by FROM translation_revisions WHERE revision_id=?", (revision_id,)).fetchone()
             if previous[0] == "APPROVED":
@@ -248,7 +301,9 @@ class LocalizationRegistry:
         """Restore an omitted FRESH state only for a current, approved revision."""
         if not str(actor or "").startswith("human:"):
             raise ValueError("FRESHNESS_RESTORE_ACTOR_REQUIRED")
-        with connect(self.path) as db:
+        event_id = self._operation_identifier("restore_unit_freshness", revision_id, source_hash, actor)
+        with write_transaction(self.path, operation="restore_unit_freshness", run_id=revision_id,
+                               batch_id=event_id, validate_replay=True) as db:
             row = db.execute("""SELECT u.unit_id,u.freshness_status,r.qa_status,r.canonical_qa_status,r.review_status
                 FROM translation_revisions r JOIN translation_units u ON u.unit_id=r.unit_id
                 JOIN translation_source_versions s ON s.source_version_id=u.source_version_id
@@ -258,15 +313,22 @@ class LocalizationRegistry:
             blockers = db.execute("SELECT COUNT(*) FROM translation_qa_findings WHERE revision_id=? AND status='OPEN' AND severity IN ('BLOCKER','ERROR','HIGH')", (revision_id,)).fetchone()[0]
             if blockers:
                 return False
+            if db.execute("SELECT 1 FROM translation_revision_events WHERE event_id=?", (event_id,)).fetchone():
+                return str(row[1]) == "FRESH"
             db.execute("UPDATE translation_units SET freshness_status='FRESH',status='APPROVED',updated_at=? WHERE unit_id=?", (_now(), row[0]))
-        self._revision_event(revision_id, "FRESHNESS_RESTORED", actor, {"source_hash": source_hash})
+            self._insert_revision_event(db, event_id, revision_id, "FRESHNESS_RESTORED", actor, {"source_hash": source_hash})
         return True
 
     def reject_revision(self, revision_id: str, *, actor: str, reason: str = "") -> bool:
-        with connect(self.path) as db:
+        event_id = self._operation_identifier("reject-revision", revision_id, actor, reason)
+        with write_transaction(self.path, operation="reject-revision", run_id=revision_id,
+                               batch_id=event_id, validate_replay=True) as db:
+            if db.execute("SELECT 1 FROM translation_revision_events WHERE event_id=?", (event_id,)).fetchone():
+                row = db.execute("SELECT review_status FROM translation_revisions WHERE revision_id=?", (revision_id,)).fetchone()
+                return bool(row and row[0] == "REJECTED")
             cur = db.execute("UPDATE translation_revisions SET review_status='REJECTED' WHERE revision_id=? AND review_status NOT IN ('APPROVED','SUPERSEDED')", (revision_id,))
-        if cur.rowcount:
-            self._revision_event(revision_id, "REJECTED", actor, {"reason": reason})
+            if cur.rowcount:
+                self._insert_revision_event(db, event_id, revision_id, "REJECTED", actor, {"reason": reason})
         return cur.rowcount == 1
 
     def get_current_approved_revision(self, official_sku: str, field_name: str, source_hash: str) -> dict[str, Any] | None:
@@ -315,7 +377,9 @@ class LocalizationRegistry:
                  approved_by: str | None = None) -> str:
         term_id = str(uuid.uuid4())
         table = "terminology_scoped_entries" if family_scope else "terminology_entries"
-        with connect(self.path) as db:
+        batch_id = value_hash(canonical_json([source_term, target_term, scope, field_scope, cat1_scope, cat2_scope, product_type_scope, family_scope, context_key]))
+        with write_transaction(self.path, operation="add_term", run_id="localization-memory",
+                               batch_id=batch_id, validate_replay=True) as db:
             row = db.execute(f"""SELECT term_id FROM {table}
                 WHERE source_term=? AND target_term=? AND target_language='zh' AND scope=?
                   AND COALESCE(field_scope,'')=COALESCE(?, '')
@@ -336,7 +400,9 @@ class LocalizationRegistry:
         tm_id = str(uuid.uuid4())
         source_hash = value_hash(source_text)
         table = "translation_memory_scoped_entries" if family_id else "translation_memory_entries"
-        with connect(self.path) as db:
+        batch_id = value_hash(canonical_json([source_hash, field_name, family_id, context_key]))
+        with write_transaction(self.path, operation="add_tm", run_id="localization-memory",
+                               batch_id=batch_id, validate_replay=True) as db:
             row = db.execute(f"SELECT tm_id FROM {table} WHERE source_language='es' AND target_language='zh' AND source_hash=? AND COALESCE(field_name,'')=COALESCE(?, '') AND COALESCE(family_id,'')=COALESCE(?, '') AND COALESCE(context_key,'')=COALESCE(?, '')", (source_hash, field_name, family_id, context_key)).fetchone()
             if row:
                 return str(row[0])
@@ -349,6 +415,22 @@ class LocalizationRegistry:
         This is an explicit shadow operation. It never updates product facts,
         localizations, Master or dictionary files.
         """
+        if not active_recovery_epoch(self.path):
+            return self._ingest_records(records, source_run_id=source_run_id, observed_at=observed_at)
+        result = {"source_versions": 0, "units": 0, "queue_insert_attempts": 0, "skipped": 0}
+        iterator = iter(records)
+        offset = 0
+        while chunk := tuple(islice(iterator, 128)):
+            batch_id = value_hash(canonical_json({"offset": offset, "records": chunk}))
+            with write_transaction(self.path, operation="registry-ingest", run_id=source_run_id,
+                                   batch_id=batch_id, validate_replay=True) as db:
+                partial = self._ingest_records(chunk, source_run_id=source_run_id, observed_at=observed_at, db=db)
+            for key in result:
+                result[key] += partial[key]
+            offset += len(chunk)
+        return result
+
+    def _ingest_records(self, records, *, source_run_id, observed_at, db=None):
         source_count = unit_count = queue_count = skipped = 0
         for record in records:
             facts = SourceFacts.from_record(record)
@@ -366,11 +448,17 @@ class LocalizationRegistry:
                 raw_value = record.get(present_key) if present_key else None
                 fields[key] = None if raw_value is None else str(raw_value).strip()
             aggregate_hash = source_hash(fields)
-            source_id = self.register_source(facts.sku, fields, aggregate_hash,
-                observed_at=record.get('_registry_observed_at', observed_at), source_run_id=source_run_id)
+            stamp = record.get('_registry_observed_at', observed_at)
+            if db is None:
+                source_id = self.register_source(facts.sku, fields, aggregate_hash,
+                                                 observed_at=stamp, source_run_id=source_run_id)
+            else:
+                source_id = self._register_source(db, facts.sku, fields, aggregate_hash,
+                                                  observed_at=stamp, source_run_id=source_run_id)
             source_count += 1
-            with connect(self.path) as db:
-                units = db.execute("""SELECT u.unit_id,u.field_name,u.source_text,u.current_revision_id,
+            context = connect(self.path) if db is None else nullcontext(db)
+            with context as connection:
+                units = connection.execute("""SELECT u.unit_id,u.field_name,u.source_text,u.current_revision_id,
                     r.qa_status,r.canonical_qa_status,r.review_status FROM translation_units u
                     LEFT JOIN translation_revisions r ON r.revision_id=u.current_revision_id
                     WHERE u.source_version_id=?""", (source_id,)).fetchall()
@@ -391,7 +479,12 @@ class LocalizationRegistry:
                         continue
                     canonical = {"name_es": "name", "cat1_es": "cat1", "cat2_es": "cat2", "spec_es": "spec", "desc_es": "description", "details_es": "details"}.get(str(unit["field_name"]), str(unit["field_name"]))
                     queue_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"translation:{facts.sku}:{aggregate_hash}:{canonical}"))
-                    db.execute("INSERT OR IGNORE INTO translation_queue(queue_id,official_sku,language,source_hash,requested_fields,reason,priority,status,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (queue_id, facts.sku, "zh", aggregate_hash, canonical, "SOURCE_VERSION_NEW_OR_CHANGED", "NORMAL", "PENDING", source_run_id, _now()))
+                    if db is not None and connection.execute(
+                        "SELECT 1 FROM translation_queue WHERE queue_id=?", (queue_id,)
+                    ).fetchone():
+                        queue_count += 1
+                        continue
+                    connection.execute("INSERT OR IGNORE INTO translation_queue(queue_id,official_sku,language,source_hash,requested_fields,reason,priority,status,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (queue_id, facts.sku, "zh", aggregate_hash, canonical, "SOURCE_VERSION_NEW_OR_CHANGED", "NORMAL", "PENDING", source_run_id, _now()))
                     queue_count += 1
         return {"source_versions": source_count, "units": unit_count, "queue_insert_attempts": queue_count, "skipped": skipped}
 
@@ -425,8 +518,8 @@ class LocalizationRegistry:
         now = _now()
         stale_before = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
         claimed: list[dict[str, Any]] = []
-        with connect(self.path) as db:
-            db.execute("BEGIN IMMEDIATE")
+        with write_transaction(self.path, operation="claim_queue", run_id=run_id or worker_id,
+                               batch_id=str(uuid.uuid4())) as db:
             # A worker can be interrupted after claiming rows but before it
             # records a result.  Requeue only old claims so a resumed run can
             # recover them without two live workers processing the same unit.
@@ -462,16 +555,17 @@ class LocalizationRegistry:
                 cur = db.execute("UPDATE translation_queue SET status='CLAIMED',claimed_at=?,last_error=? WHERE queue_id=? AND status IN ('PENDING','RETRY')", (now, worker_id, row[0]))
                 if cur.rowcount == 1:
                     claimed.append(dict(row))
-            db.commit()
         return claimed
 
     def complete_queue(self, queue_id: str) -> bool:
-        with connect(self.path) as db:
+        with write_transaction(self.path, operation="complete_queue", run_id=queue_id,
+                               batch_id=str(uuid.uuid4())) as db:
             cur = db.execute("UPDATE translation_queue SET status='COMPLETED',completed_at=? WHERE queue_id=? AND status='CLAIMED'", (_now(), queue_id))
             return cur.rowcount == 1
 
     def fail_queue(self, queue_id: str, error: str, *, retry: bool = True, max_retries: int = 3) -> bool:
-        with connect(self.path) as db:
+        with write_transaction(self.path, operation="fail_queue", run_id=queue_id,
+                               batch_id=str(uuid.uuid4())) as db:
             row = db.execute("SELECT retry_count FROM translation_queue WHERE queue_id=? AND status='CLAIMED'", (queue_id,)).fetchone()
             if not row:
                 return False
@@ -482,7 +576,8 @@ class LocalizationRegistry:
 
     def block_queue(self, queue_id: str, error: str) -> bool:
         """Terminally block a queue item after a deterministic QA blocker."""
-        with connect(self.path) as db:
+        with write_transaction(self.path, operation="block_queue", run_id=queue_id,
+                               batch_id=str(uuid.uuid4())) as db:
             cur = db.execute("UPDATE translation_queue SET status='BLOCKED',last_error=? WHERE queue_id=? AND status='CLAIMED'", (str(error)[:1000], queue_id))
             return cur.rowcount == 1
 
@@ -492,7 +587,8 @@ class LocalizationRegistry:
         if not ids:
             return 0
         placeholders = ",".join("?" for _ in ids)
-        with connect(self.path) as db:
+        with write_transaction(self.path, operation="requeue_blocked", run_id="selected-queue",
+                               batch_id=str(uuid.uuid4())) as db:
             cur = db.execute(
                 f"UPDATE translation_queue SET status='RETRY',last_error=? WHERE queue_id IN ({placeholders}) AND status='BLOCKED'",
                 (str(reason)[:1000], *ids),

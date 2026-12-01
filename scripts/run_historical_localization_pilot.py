@@ -6,11 +6,12 @@ never calls a provider and never fabricates a target or an approval identity.
 import argparse
 import hashlib
 import json
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from action_tracker.config import load_settings
-from action_tracker.database.connection import connect
+from action_tracker.database.connection import bind_recovery_epoch, connect
 from action_tracker.database.integration import regenerate_compatibility_exports
 from action_tracker.database.production import ProductionWriter, apply_approved_localization_patches
 from action_tracker.database.repository import ProductionRepository
@@ -24,6 +25,7 @@ from action_tracker.localization.history_recovery import build_historical_source
 from action_tracker.localization.product_family import context_for_field
 from action_tracker.localization.qa import guard_translation
 from action_tracker.localization.runtime_builder import build_translation_runtime
+from action_tracker.operations.storage_v5_cli import configured_candidate, require_isolated_outputs, shared_baseline
 from action_tracker.services.hashing import localization_source_hash, localization_field_source_hash
 from action_tracker.services.runtime import RunLock
 from action_tracker.data_quality.rules import contains_ui_transport_text, contains_html_markup
@@ -153,12 +155,22 @@ def main():
     for key in ("state", "temp", "backups", "exports"):
         cfg["paths"][key] = args.projection_root / key
     cfg["paths"]["master"] = args.projection_root / "master" / "Action_Master.xlsx"
+    recovery = configured_candidate(cfg, args.database)
+    if recovery:
+        require_isolated_outputs(recovery, cfg, args.projection_root, args.output)
+        if args.backup:
+            raise ValueError("V5_HISTORICAL_REPAIR_REQUIRES_SHARED_BASELINE")
     if not cfg["paths"]["master"].exists():
         raise ValueError("PILOT_MASTER_COPY_REQUIRED")
     args.output.mkdir(parents=True, exist_ok=True)
     lock = RunLock(cfg["paths"]["state"]); lock.acquire("historical-reviewed-pilot", command="historical-localization")
-    try:
-        backup = verified_backup(args.database, args.backup) if args.backup else None
+    with ExitStack() as resources:
+        resources.callback(lock.release)
+        if recovery:
+            resources.enter_context(bind_recovery_epoch(recovery, task_id="historical-" + args.batch_id))
+            backup = shared_baseline(recovery)
+        else:
+            backup = verified_backup(args.database, args.backup) if args.backup else None
         source_result = None
         if args.source_manifest:
             source_rows = [json.loads(line) for line in args.source_manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -266,8 +278,6 @@ def main():
                   "backup": backup, "source_recovery": source_result}
         (args.output / "pilot_review_apply.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps({"applied_fields": result["applied_fields"], "reviewed_fields": len(outcomes), "qwen_calls": 0}, ensure_ascii=False))
-    finally:
-        lock.release()
 
 
 if __name__ == "__main__": main()

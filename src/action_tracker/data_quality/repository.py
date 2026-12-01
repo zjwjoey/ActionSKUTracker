@@ -3,11 +3,13 @@ from __future__ import annotations
 """Persistence for issues, metrics and repair workflow metadata."""
 
 from datetime import datetime, timezone
+from contextlib import nullcontext
+from hashlib import sha256
 import json
 from pathlib import Path
 from typing import Iterable, Mapping, Any
 
-from ..database.connection import connect
+from ..database.connection import active_recovery_epoch, connect, write_transaction
 from .contracts import DataQualityIssue, CollectionMetric, canonical_json
 from .schema import ensure_data_quality_schema
 
@@ -22,9 +24,9 @@ class DataQualityRepository:
         if ensure_schema:
             ensure_data_quality_schema(self.path)
 
-    def save_issues(self, issues: Iterable[DataQualityIssue]) -> int:
+    def save_issues(self, issues: Iterable[DataQualityIssue], *, _connection=None) -> int:
         rows = list(issues)
-        with connect(self.path) as db:
+        with (connect(self.path) if _connection is None else nullcontext(_connection)) as db:
             for issue in rows:
                 d = issue.as_dict()
                 db.execute(
@@ -59,9 +61,9 @@ class DataQualityRepository:
         with connect(self.path) as db:
             return [dict(row) for row in db.execute(query, args).fetchall()]
 
-    def save_metrics(self, metrics: Iterable[CollectionMetric]) -> int:
+    def save_metrics(self, metrics: Iterable[CollectionMetric], *, _connection=None) -> int:
         rows = list(metrics)
-        with connect(self.path) as db:
+        with (connect(self.path) if _connection is None else nullcontext(_connection)) as db:
             for metric in rows:
                 d = metric.as_dict()
                 db.execute(
@@ -84,6 +86,24 @@ class DataQualityRepository:
                      d["created_at"] or now_utc(), d.get("observation_date")),
                 )
         return len(rows)
+
+    def save_collection_evidence(self, run_id: str, metrics, issues) -> None:
+        if active_recovery_epoch(self.path) is None:
+            self.save_metrics(metrics)
+            self.save_issues(issues)
+            return
+        from ..operations.storage_v5_epoch import TransactionAlreadyCommitted
+
+        payload = {"metrics": [row.as_dict() for row in metrics], "issues": [row.as_dict() for row in issues]}
+        evidence_hash = sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+        try:
+            with write_transaction(self.path, operation="collection-quality-evidence",
+                                   run_id=run_id, batch_id=evidence_hash) as db:
+                self.save_metrics(metrics, _connection=db)
+                self.save_issues(issues, _connection=db)
+        except TransactionAlreadyCommitted:
+            # The exact same evidence is already durable for this task.
+            return
 
     def get_metrics(self, run_id: str | None = None) -> list[dict[str, Any]]:
         with connect(self.path) as db:

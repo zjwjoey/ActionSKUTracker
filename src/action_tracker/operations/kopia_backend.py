@@ -45,6 +45,8 @@ class BackendConfig:
     timeout_seconds: int = 300
     read_retries: int = 1
     max_parallel: int = 1
+    content_cache_limit_mib: int | None = None
+    metadata_cache_limit_mib: int | None = None
 
     def __post_init__(self):
         if type(self.enabled) is not bool:
@@ -61,6 +63,9 @@ class BackendConfig:
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
                 raise BackendError("KOPIA_RUNTIME_LIMIT_INVALID")
+        for value in (self.content_cache_limit_mib, self.metadata_cache_limit_mib):
+            if value is not None and (type(value) is not int or not 1 <= value <= 1024):
+                raise BackendError("KOPIA_CACHE_LIMIT_INVALID")
         if self.endpoint:
             endpoint_host(self.endpoint)
         if self.bucket and not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", self.bucket):
@@ -188,6 +193,7 @@ class KopiaBackend:
         self._readonly = True
         self._repository_id = config.expected_repository_id
         self._deadline: float | None = None
+        self.snapshot_capacity_probe = None
 
     def set_deadline(self, monotonic_deadline: float | None):
         if monotonic_deadline is not None and (type(monotonic_deadline) not in {int, float}
@@ -251,6 +257,29 @@ class KopiaBackend:
                 "--disable-repository-log", "--disable-file-logging", "--disable-content-log",
                 "--no-progress", "--log-dir", str(self.workspace / "logs")]
 
+    def _run_snapshot_with_capacity_probe(self, command, *, deadline):
+        probe = self.snapshot_capacity_probe
+        probe()
+        process = subprocess.Popen(command, env=self._environment(), stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                   text=True, encoding="utf-8", errors="replace")
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, self.config.timeout_seconds)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(remaining, .25))
+                except subprocess.TimeoutExpired:
+                    probe()
+                else:
+                    probe()
+                    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
     def _run(self, args: list[str], *, readonly: bool = False, json_result: bool = False):
         self._prepare()
         deadline = time.monotonic() + self.config.timeout_seconds
@@ -262,9 +291,13 @@ class KopiaBackend:
             if remaining <= 0:
                 raise BackendError("CONNECTION_TIMEOUT" if readonly else "KOPIA_WRITE_OUTCOME_UNKNOWN")
             try:
-                process = subprocess.run(self._base() + args, env=self._environment(),
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    stdin=subprocess.DEVNULL, timeout=remaining)
+                command = self._base() + args
+                if self.snapshot_capacity_probe is not None and args[:2] == ["snapshot", "create"]:
+                    process = self._run_snapshot_with_capacity_probe(command, deadline=deadline)
+                else:
+                    process = subprocess.run(command, env=self._environment(),
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        stdin=subprocess.DEVNULL, timeout=remaining)
             except subprocess.TimeoutExpired:
                 raise BackendError("CONNECTION_TIMEOUT" if readonly else "KOPIA_WRITE_OUTCOME_UNKNOWN") from None
             except OSError:
@@ -293,6 +326,11 @@ class KopiaBackend:
         args = ["repository", action, "filesystem" if self._local else "s3",
                 "--no-check-for-updates", "--no-enable-actions",
                 "--cache-directory", str(self.workspace / "cache")]
+        limits = (("content", self.config.content_cache_limit_mib),
+                  ("metadata", self.config.metadata_cache_limit_mib))
+        for cache, limit in limits:
+            if limit is not None:
+                args.extend((f"--{cache}-cache-size-mb={limit}", f"--{cache}-cache-size-limit-mb={limit}"))
         if self._local:
             args += ["--path", str(_safe_path(Path(self.config.repository_path)))]
         else:
@@ -412,7 +450,8 @@ class KopiaBackend:
         if (not isinstance(snapshot_id, str) or not re.fullmatch(r"[0-9a-f]{32}", snapshot_id)
                 or not isinstance(obj, str) or not re.fullmatch(r"[a-zA-Z0-9]{1,256}", obj)):
             raise BackendError("KOPIA_SNAPSHOT_RESPONSE_INVALID")
-        incomplete = bool(raw.get("incompleteReason") or stats.get("errorCount") or
+        incomplete_reason = raw.get("incompleteReason") or summary.get("incomplete")
+        incomplete = bool(incomplete_reason or stats.get("errorCount") or
                           stats.get("ignoredErrorCount") or summary.get("numFailed"))
         size, count = summary.get("size", stats.get("totalSize", 0)), summary.get("files", stats.get("fileCount", 0))
         if type(size) is not int or size < 0 or type(count) is not int or count < 0:
@@ -424,7 +463,7 @@ class KopiaBackend:
                 "logical_bytes": size,
                 "file_count": count,
                 "excluded_file_count": stats.get("excludedFileCount", 0),
-                "incomplete": incomplete, "started_at": raw.get("startTime"),
+                "incomplete": incomplete, "incomplete_reason": incomplete_reason, "started_at": raw.get("startTime"),
                 "finished_at": raw.get("endTime"), "pins": raw.get("pins", []), "reused": False}
 
     def list_snapshots(self, *, backup_set_id: str | None = None) -> list[dict]:
@@ -470,13 +509,23 @@ class KopiaBackend:
                 raise BackendError("KOPIA_SOURCE_REPOSITORY_OVERLAP")
         existing = self.list_snapshots(backup_set_id=backup_set_id)
         if existing:
-            if len(existing) != 1 or existing[0]["incomplete"]:
+            complete = [item for item in existing if not item["incomplete"]]
+            source_name = os.path.normcase(str(source))
+            limited_v5 = backup_set_id.startswith(("v5-base-", "v5-journal-")) and all(
+                item.get("incomplete_reason") == "limit reached"
+                and item["source_sha256"] == inventory["source_sha256"]
+                and isinstance(item["source_path"], str)
+                and os.path.normcase(str(Path(item["source_path"]).resolve())) == source_name
+                for item in existing if item["incomplete"]
+            )
+            if len(complete) > 1 or (len(complete) != len(existing) and not limited_v5):
                 raise BackendError("KOPIA_BACKUP_SET_SNAPSHOT_CONFLICT")
-            snapshot = existing[0]
-            if (os.path.normcase(str(Path(snapshot["source_path"]).resolve())) != os.path.normcase(str(source))
-                    or any(snapshot[key] != inventory[key] for key in inventory)):
-                raise BackendError("KOPIA_BACKUP_SET_SOURCE_CONFLICT")
-            return {**snapshot, "reused": True, "metrics": {"uploaded_bytes": _unknown()}}
+            if complete:
+                snapshot = complete[0]
+                if (os.path.normcase(str(Path(snapshot["source_path"]).resolve())) != source_name
+                        or any(snapshot[key] != inventory[key] for key in inventory)):
+                    raise BackendError("KOPIA_BACKUP_SET_SOURCE_CONFLICT")
+                return {**snapshot, "reused": True, "metrics": {"uploaded_bytes": _unknown()}}
         if resume_only:
             raise BackendError("SNAPSHOT_OUTCOME_UNRESOLVED")
         self._write_gate()
@@ -489,6 +538,8 @@ class KopiaBackend:
                          "--tags", "source-sha256:" + inventory["source_sha256"],
                          "--pin", "action-backup-retention"], json_result=True)
         snapshot = self._snapshot(raw)
+        if snapshot["incomplete_reason"] == "limit reached":
+            raise BackendError("KOPIA_UPLOAD_LIMIT_EXCEEDED")
         if snapshot["backup_set_id"] != backup_set_id or snapshot["incomplete"]:
             raise BackendError("KOPIA_SNAPSHOT_INCOMPLETE")
         if any(snapshot[key] != inventory[key] for key in inventory):
@@ -519,6 +570,37 @@ class KopiaBackend:
                 "unique_object_bytes_read": stats.get("readBytes"),
                 "verification": "KOPIA_100_PERCENT_FILES", "business_restore_verified": False,
                 "downloaded_bytes": _unknown()}
+
+    def full_maintenance(self) -> dict:
+        """Run local full maintenance with Kopia safety checks and reverify snapshots."""
+        self._write_gate()
+        if not self._local:
+            raise BackendError("KOPIA_V5_MAINTENANCE_LOCAL_ONLY")
+        before = self.storage_usage()
+        ids = {item["snapshot_id"] for item in self.list_snapshots() if not item["incomplete"]}
+        if not ids:
+            raise BackendError("KOPIA_V5_MAINTENANCE_REQUIRES_VERIFIED_SNAPSHOT")
+        for snapshot_id in sorted(ids):
+            self.verify_snapshot(snapshot_id)
+        self._run(["maintenance", "run", "--full", "--safety=full"])
+        if not ids.issubset({item["snapshot_id"] for item in self.list_snapshots() if not item["incomplete"]}):
+            raise BackendError("KOPIA_V5_MAINTENANCE_RECOVERY_POINT_CHANGED")
+        for snapshot_id in sorted(ids):
+            self.verify_snapshot(snapshot_id)
+        return {"status": "PASS", "snapshots_verified": len(ids),
+                "usage_before": before, "usage_after": self.storage_usage()}
+
+    def delete_verified_v5_journal_snapshot(self, snapshot_id: str) -> None:
+        """The V5 retention executor is the only caller. No pack files are edited."""
+        self._write_gate()
+        if not self._local:
+            raise BackendError("KOPIA_V5_RETIREMENT_LOCAL_ONLY")
+        document = self._find_snapshot(snapshot_id)
+        if not (document["backup_set_id"] or "").startswith("v5-journal-"):
+            raise BackendError("KOPIA_V5_ONLY_JOURNAL_RETIREMENT_ALLOWED")
+        self._run(["snapshot", "delete", "--delete", snapshot_id])
+        if any(item["snapshot_id"] == snapshot_id for item in self.list_snapshots()):
+            raise BackendError("KOPIA_V5_RETIREMENT_NOT_CONFIRMED")
 
     def restore_snapshot(self, snapshot_id: str, target: Path) -> dict:
         snapshot = self._find_snapshot(snapshot_id)

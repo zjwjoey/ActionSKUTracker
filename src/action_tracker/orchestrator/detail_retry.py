@@ -142,6 +142,33 @@ def run_detail_retry(cfg: dict[str, Any], parent_run_id: str) -> dict:
     return report
 
 
+def _apply_sqlite_details(cfg, run_id, report, details, mode):
+    from contextlib import nullcontext
+
+    from ..database.connection import active_recovery_epoch, bind_recovery_epoch
+    from ..database.integration import database_path, regenerate_compatibility_exports
+    from ..database.production import apply_detail_corrections
+    from ..operations.storage_v5_cli import configured_candidate, require_isolated_outputs, shared_baseline
+
+    database = database_path(cfg)
+    active = active_recovery_epoch(database)
+    configured = None if active else configured_candidate(cfg, database)
+    recovery = active or configured
+    if recovery:
+        require_isolated_outputs(recovery, cfg)
+    binding = bind_recovery_epoch(configured, task_id=f"detail-{mode.lower()}-{run_id}") if configured else nullcontext()
+    with binding:
+        backup = shared_baseline(recovery) if recovery else None
+        result = apply_detail_corrections(
+            database, parent_run_id=run_id, details_by_sku=details, mode=mode,
+            source_run_date=str(report.get("run_date") or ""),
+        )
+        result["compatibility_projection"] = regenerate_compatibility_exports(cfg, result["commit_id"])
+    if backup:
+        result["backup"] = backup
+    return result
+
+
 def apply_detail_retry(cfg: dict[str, Any], parent_run_id: str) -> dict:
     """Merge a complete, validated detail retry into an already committed Master.
 
@@ -171,18 +198,9 @@ def apply_detail_retry(cfg: dict[str, Any], parent_run_id: str) -> dict:
     if pending:
         raise ValueError(f"DETAIL_RETRY_INCOMPLETE: {len(pending)} SKU(s) still pending")
 
-    from ..database.integration import database_path, regenerate_compatibility_exports, storage_mode
+    from ..database.integration import storage_mode
     if storage_mode(cfg) == "SQLITE_PRIMARY":
-        from ..database.production import apply_detail_corrections
-        result = apply_detail_corrections(
-            database_path(cfg), parent_run_id=parent_run_id, details_by_sku=completed, mode="APPLY",
-            source_run_date=str(parent_report.get("run_date") or ""),
-        )
-        # Excel/CSV are compatibility projections only.  Rebuild them from
-        # the corrected PRIMARY facts; never route Detail through the legacy
-        # Master writer in this mode.
-        result["compatibility_projection"] = regenerate_compatibility_exports(cfg, result["commit_id"])
-        return result
+        return _apply_sqlite_details(cfg, parent_run_id, parent_report, completed, "APPLY")
 
     current = reader.load_current(paths["master"])
     expected_current = parent_report.get("today_sku")
@@ -252,15 +270,9 @@ def backfill_missing_details(cfg: dict[str, Any], source_run_id: str) -> dict:
     if not planned or planned - set(completed):
         raise ValueError("SOURCE_DETAIL_EVIDENCE_INCOMPLETE")
 
-    from ..database.integration import database_path, regenerate_compatibility_exports, storage_mode
+    from ..database.integration import storage_mode
     if storage_mode(cfg) == "SQLITE_PRIMARY":
-        from ..database.production import apply_detail_corrections
-        result = apply_detail_corrections(
-            database_path(cfg), parent_run_id=source_run_id, details_by_sku=completed, mode="BACKFILL",
-            source_run_date=str(source_report.get("run_date") or ""),
-        )
-        result["compatibility_projection"] = regenerate_compatibility_exports(cfg, result["commit_id"])
-        return result
+        return _apply_sqlite_details(cfg, source_run_id, source_report, completed, "BACKFILL")
 
     current = reader.load_current(paths["master"])
     candidates = planned & set(current)

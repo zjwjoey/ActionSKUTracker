@@ -13,9 +13,10 @@ import json
 import os
 from pathlib import Path
 from typing import Any, Mapping
+from uuid import uuid4
 
 from .production import CommitBundle, ProductionWriter, ProductionDatabaseError, mark_export_sync
-from .connection import connect
+from .connection import connect, write_transaction
 from ..knowledge.contracts import source_hash as knowledge_source_hash
 from ..localization.formatter import format_unit_price
 from ..localization.hashes import value_hash
@@ -560,7 +561,8 @@ def regenerate_pending_exports(cfg: Mapping[str, Any], *, commit_id: str | None 
             # Keep the sync record operationally visible and retryable.  A
             # later formal commit will supersede it; otherwise a resume can
             # retry this exact current-head projection without recollecting.
-            with connect(db_path) as db:
+            with write_transaction(db_path, operation="export-sync-failed", run_id=value,
+                                   batch_id=uuid4().hex) as db:
                 db.execute(
                     "UPDATE export_sync SET status='FAILED',error=?,last_attempt_at=CURRENT_TIMESTAMP WHERE commit_id=? AND status IN ('PENDING','FAILED')",
                     (f"{type(exc).__name__}: {exc}", value),

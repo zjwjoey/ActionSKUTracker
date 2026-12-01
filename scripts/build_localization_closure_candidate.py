@@ -9,19 +9,22 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import shutil
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 from openpyxl import load_workbook
 
+from action_tracker.database.connection import recovery_managed
 from action_tracker.database.provenance import sync_localization_field_provenance
 from action_tracker.database.repository import ProductionRepository
 from action_tracker.database.schema import migrate_v2
 from action_tracker.localization.release_gate import audit_research_release, load_allowed_tokens
 from action_tracker.exporting.dictionary_join import build_zh_rows_from_localized_source
+from action_tracker.operations.backup_sets import safe_path
+from action_tracker.operations.storage_foundation import read_database
 from action_tracker.services.hashing import localization_source_hash
 
 
@@ -42,12 +45,17 @@ def _sha256(path: Path) -> str:
 
 
 def _copy_db(source: Path, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        target.unlink()
-    source_uri = f"file:{Path(source).absolute().as_posix()}?mode=ro"
-    with sqlite3.connect(source_uri, uri=True) as src, sqlite3.connect(target) as dst:
-        src.backup(dst)
+    source, target = safe_path(source), safe_path(target, file=False)
+    if source == target or target.exists():
+        raise ValueError("LOCALIZATION_CLOSURE_REQUIRES_UNUSED_DB_PATH")
+    with read_database(source) as src:
+        if recovery_managed(src):
+            raise ValueError("LOCALIZATION_CLOSURE_REQUIRES_V5_RESTORE_WORKFLOW")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb"):
+            pass
+        with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True)) as dst:
+            src.backup(dst)
 
 
 def _load_workbook(path: Path) -> dict[str, dict[str, str]]:
@@ -159,6 +167,9 @@ def _mark_source_absent(candidate: Path, entries: list[tuple[str, str]]) -> None
 
 
 def build(source_db: Path, reviewed_workbook: Path, output_db: Path, report_path: Path, dictionary_root: Path) -> dict:
+    report_path = safe_path(report_path, file=False)
+    if report_path.exists() or report_path == output_db.resolve():
+        raise ValueError("LOCALIZATION_CLOSURE_REQUIRES_UNUSED_REPORT_PATH")
     _copy_db(source_db, output_db)
     migrate_v2(output_db, role="PRIMARY")
     reviewed = _load_workbook(reviewed_workbook)
@@ -181,7 +192,8 @@ def build(source_db: Path, reviewed_workbook: Path, output_db: Path, report_path
         "production_write": False, "candidate_only": True,
     }
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with report_path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return report
 
 

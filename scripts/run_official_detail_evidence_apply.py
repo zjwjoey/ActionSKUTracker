@@ -4,6 +4,7 @@ Default is a read-only preview. Commit uses the daily lock, verified backup,
 current-head/source guards and normal compatibility export synchronization.
 """
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from action_tracker.config import load_settings
+from action_tracker.database.connection import bind_recovery_epoch
 from action_tracker.database.integration import database_path, regenerate_compatibility_exports
 from action_tracker.database.production import apply_detail_corrections
 from action_tracker.database.repository import ProductionRepository
@@ -19,6 +21,7 @@ from action_tracker.localization.history_audit import verified_backup
 from action_tracker.products.parser import normalize_verified_specification_rows
 from action_tracker.services.runtime import RunLock
 from action_tracker.services.hashing import localization_source_hash
+from action_tracker.operations.storage_v5_cli import configured_candidate, require_isolated_outputs, shared_baseline
 
 
 def main():
@@ -29,6 +32,9 @@ def main():
     args = parser.parse_args()
     cfg = load_settings()
     db_path = database_path(cfg)
+    recovery = configured_candidate(cfg, db_path)
+    if recovery:
+        require_isolated_outputs(recovery, cfg, args.output)
     repo = ProductionRepository(db_path)
     args.output.mkdir(parents=True, exist_ok=True)
     evidence = json.loads(args.evidence.read_text(encoding="utf-8"))
@@ -36,7 +42,11 @@ def main():
         raise ValueError("OFFICIAL_BROWSER_EVIDENCE_AND_AUTHORIZATION_REQUIRED")
     lock = RunLock(Path(cfg["paths"]["state"]))
     lock.acquire("official-detail-evidence", command="official-detail-evidence-apply")
-    try:
+    with ExitStack() as resources:
+        resources.callback(lock.release)
+        if recovery and args.commit:
+            task_id = "official-detail-" + hashlib.sha256(args.evidence.read_bytes()).hexdigest()
+            resources.enter_context(bind_recovery_epoch(recovery, task_id=task_id))
         head = repo.latest_commit_info()
         if head["commit_id"] != evidence["expected_base_commit_id"]:
             raise ValueError("OFFICIAL_DETAIL_EVIDENCE_BASE_CHANGED")
@@ -67,9 +77,9 @@ def main():
         if not args.commit or not details:
             return
         backup_path = Path(cfg["paths"]["backups"]) / "official_detail" / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + ".sqlite3")
-        backup = verified_backup(db_path, backup_path)
+        backup = shared_baseline(recovery) if recovery else verified_backup(db_path, backup_path)
         (args.output / "backup.json").write_text(json.dumps(backup, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(json.dumps({"phase": "BACKUP_RESTORE_VERIFIED"}), flush=True)
+        print(json.dumps({"phase": "RECOVERY_BASELINE_VERIFIED" if recovery else "BACKUP_RESTORE_VERIFIED"}), flush=True)
         # Revalidate the head and source bindings after the backup. A normal
         # official source update may invalidate Chinese freshness, never text.
         if repo.latest_commit_info()["commit_id"] != head["commit_id"]:
@@ -80,8 +90,6 @@ def main():
         sync = regenerate_compatibility_exports(cfg, result["commit_id"])
         (args.output / "export_sync.json").write_text(json.dumps(sync, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         print(json.dumps({"phase": "EXPORT_SYNC", **sync}, ensure_ascii=False, default=str), flush=True)
-    finally:
-        lock.release()
 
 
 if __name__ == "__main__":
