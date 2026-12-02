@@ -250,6 +250,10 @@ class KopiaBackend:
             env.update(AWS_ACCESS_KEY_ID=self.credentials.access_key,
                        AWS_SECRET_ACCESS_KEY=self.credentials.secret_key,
                        AWS_SESSION_TOKEN=self.credentials.session_token)
+        if self.snapshot_capacity_probe is not None:
+            temp = self.workspace / "native-tmp"
+            temp.mkdir(exist_ok=True)
+            env.update(TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp))
         return env
 
     def _base(self):
@@ -293,7 +297,8 @@ class KopiaBackend:
                 raise BackendError("CONNECTION_TIMEOUT" if readonly else "KOPIA_WRITE_OUTCOME_UNKNOWN")
             try:
                 command = self._base() + args
-                if self.snapshot_capacity_probe is not None and args[:2] == ["snapshot", "create"]:
+                monitored = args[:2] in (["snapshot", "create"], ["snapshot", "verify"], ["maintenance", "run"])
+                if self.snapshot_capacity_probe is not None and monitored:
                     process = self._run_snapshot_with_capacity_probe(command, deadline=deadline)
                 else:
                     process = subprocess.run(command, env=self._environment(),
@@ -572,7 +577,7 @@ class KopiaBackend:
                 "verification": "KOPIA_100_PERCENT_FILES", "business_restore_verified": False,
                 "downloaded_bytes": _unknown()}
 
-    def full_maintenance(self) -> dict:
+    def full_maintenance(self, *, native_defaults=False) -> dict:
         """Run local full maintenance with Kopia safety checks and reverify snapshots."""
         self._write_gate()
         if not self._local:
@@ -583,7 +588,10 @@ class KopiaBackend:
             raise BackendError("KOPIA_V5_MAINTENANCE_REQUIRES_VERIFIED_SNAPSHOT")
         for snapshot_id in sorted(ids):
             self.verify_snapshot(snapshot_id)
-        self._run(["maintenance", "run", "--full", "--safety=full"])
+        args = ["maintenance", "run", "--full"]
+        if not native_defaults:
+            args.append("--safety=full")
+        self._run(args)
         if not ids.issubset({item["snapshot_id"] for item in self.list_snapshots() if not item["incomplete"]}):
             raise BackendError("KOPIA_V5_MAINTENANCE_RECOVERY_POINT_CHANGED")
         for snapshot_id in sorted(ids):
@@ -599,6 +607,24 @@ class KopiaBackend:
         document = self._find_snapshot(snapshot_id)
         if not (document["backup_set_id"] or "").startswith("v5-journal-"):
             raise BackendError("KOPIA_V5_ONLY_JOURNAL_RETIREMENT_ALLOWED")
+        self._run(["snapshot", "delete", "--delete", snapshot_id])
+        if any(item["snapshot_id"] == snapshot_id for item in self.list_snapshots()):
+            raise BackendError("KOPIA_V5_RETIREMENT_NOT_CONFIRMED")
+
+    def delete_verified_v52_recovery_snapshot(self, expected: dict) -> None:
+        """Retire one exact baseline or journal authorized by the retention coordinator."""
+        self._write_gate()
+        if not self._local:
+            raise BackendError("KOPIA_V5_RETIREMENT_LOCAL_ONLY")
+        snapshot_id = expected["snapshot_id"]
+        actual = self._find_snapshot(snapshot_id)
+        tag = actual["backup_set_id"] or ""
+        if (not re.fullmatch(r"v5-(?:base-[0-9a-f]{32}|journal-[0-9a-f]{32}-[0-9]+)", tag)
+                or actual["incomplete"] or actual["file_count"] != 1
+                or any(pin != "action-backup-retention" for pin in actual["pins"])
+                or any((sorted(actual[key]) if key == "pins" else actual[key]) != value
+                       for key, value in expected.items())):
+            raise BackendError("KOPIA_V52_RETIREMENT_SNAPSHOT_CHANGED_OR_PROTECTED")
         self._run(["snapshot", "delete", "--delete", snapshot_id])
         if any(item["snapshot_id"] == snapshot_id for item in self.list_snapshots()):
             raise BackendError("KOPIA_V5_RETIREMENT_NOT_CONFIRMED")

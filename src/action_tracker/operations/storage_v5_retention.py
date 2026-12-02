@@ -148,6 +148,7 @@ def _plan_locked(epoch, archive, baseline, checkpoints, proof_files, *, daily, w
     if any(type(value) is not int or value < 0 for value in (daily, weekly, monthly)):
         raise RecoveryError("V5_RETENTION_COUNTS_INVALID")
     points = []
+    unavailable = []
     for path in sorted(archive.glob("receipt-*.json")):
         item = validate_seal(read_json(safe_path(path)), ARCHIVED)
         sequence = item["tip"]["sequence"]
@@ -162,6 +163,13 @@ def _plan_locked(epoch, archive, baseline, checkpoints, proof_files, *, daily, w
             if retired["journal_snapshot_id"] != item["journal_snapshot_id"]:
                 raise RecoveryError("V5_RETENTION_MARKER_MISMATCH")
             continue
+        if (epoch.root / "retention-v52").is_dir():
+            from .storage_v52_retention import StorageRetentionCoordinator
+
+            retired_snapshots = StorageRetentionCoordinator(epoch, None)._finished(item["repository_id"])
+            if retired_snapshots.intersection(item[key] for key in ("baseline_snapshot_id", "journal_snapshot_id")):
+                unavailable.append({"sequence": sequence, "reason": "V52_ARCHIVE_PATH_RETIRED"})
+                continue
         points.append((item, path))
     points.sort(key=lambda item: item[0]["tip"]["sequence"], reverse=True)
     verified = set()
@@ -216,7 +224,7 @@ def _plan_locked(epoch, archive, baseline, checkpoints, proof_files, *, daily, w
         held.append({**item, "reason": reason})
     return seal({"status": "PASS", "preview_only": True, "epoch_id": baseline["head"]["epoch_id"],
                  "policy": {"daily": daily, "weekly": weekly, "monthly": monthly},
-                 "candidates": eligible, "held": held})
+                 "candidates": eligible, "held": held, **({"unavailable_receipts": unavailable} if unavailable else {})})
 
 
 def hold_recovery_point(epoch, sequence, authorization_reference, *, epoch_id=None):
@@ -238,6 +246,8 @@ def hold_recovery_point(epoch, sequence, authorization_reference, *, epoch_id=No
 
 def retire(epoch, backend, clearance, proof_files, *, daily=7, weekly=4, monthly=12, epoch_id=None):
     """Explicitly retire one previewed journal snapshot in an isolated scope."""
+    if (epoch.root / "retention-v52").is_dir():
+        raise RecoveryError("V52_REPOSITORY_WIDE_CLEARANCE_REQUIRED")
     clearance = validate_seal(clearance, "STORAGE_V5_RETIREMENT_CLEARANCE_V1")
     sequence = clearance["sequence"]
     snapshot_id = clearance["journal_snapshot_id"]

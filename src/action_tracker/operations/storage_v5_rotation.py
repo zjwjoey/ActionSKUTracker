@@ -201,7 +201,7 @@ def staged_rotation_head(epoch, *, expected_epoch_id, repository, migration=None
 
 
 def rotate(epoch, backend, *, expected_epoch_id, max_upload_bytes, failpoint=no_failpoint,
-           staged_predecessor=None, migration: SchemaMigration | None = None):
+           staged_predecessor=None, migration: SchemaMigration | None = None, fingerprint_v2=False):
     """Switch HEAD to a complete, independently recovered cycle in one SQLite commit.
 
     Production activation is outside this isolated workspace API. The caller
@@ -262,7 +262,8 @@ def rotate(epoch, backend, *, expected_epoch_id, max_upload_bytes, failpoint=no_
             index_fields = {"operation_index": index, "operations_hash": index}
             anchor = sha(["STORAGE_V51_ROTATION", prior, new_id, index])
             closure = {"closed_cycle_hash": close_cycle(
-                epoch, prior, manifest, entries, live, predecessor)["document_sha256"]}
+                epoch, prior, manifest, entries, live, predecessor,
+                fingerprint_v2=fingerprint_v2)["document_sha256"]}
         successor = {**prior, "epoch_id": new_id, "sequence": 0, "tx_id": "baseline",
                      "journal_hash": anchor}
         if migration is not None:

@@ -37,7 +37,7 @@ def register(subcommands):
     for action in ("initialize", "check", "restore", "archive", "restore-archive", "retention-preview",
                    "maintenance", "rotation-plan", "rotate", "retire", "release-local-baseline",
                    "place-retention-hold", "journal-release-preview", "release-local-journal",
-                   "worker-run", "restore-operation-index"):
+                   "worker-run", "restore-operation-index", "retention-clearance"):
         command = commands.add_parser(action)
         command.add_argument("--workspace", type=Path, required=True)
         if action == "initialize":
@@ -57,6 +57,8 @@ def register(subcommands):
             archive_mode = command.add_mutually_exclusive_group()
             archive_mode.add_argument("--resume-only", action="store_true")
             archive_mode.add_argument("--finish-pending", action="store_true")
+        if action in {"rotate", "restore-archive"}:
+            command.add_argument("--fingerprint-v2", action="store_true")
         if action == "restore-archive":
             command.add_argument("--receipt", type=Path, required=True)
             command.add_argument("--replay-workspace-bytes", type=int)
@@ -83,6 +85,24 @@ def register(subcommands):
         if action == "place-retention-hold":
             command.add_argument("--sequence", type=int, required=True)
             command.add_argument("--authorization-reference", required=True)
+        if action in {"retention-preview", "retire"}:
+            command.add_argument("--repository-wide", action="store_true")
+        if action == "maintenance":
+            command.add_argument("--lifecycle-v52", action="store_true")
+            command.add_argument("--native-defaults", action="store_true")
+            command.add_argument("--restore-proof", action="append", default=[], type=Path)
+            command.add_argument("--keep-daily", type=int, default=7)
+            command.add_argument("--keep-weekly", type=int, default=4)
+            command.add_argument("--keep-monthly", type=int, default=12)
+        if action == "retention-preview":
+            command.add_argument("--repository", type=Path)
+            command.add_argument("--repository-id")
+            command.add_argument("--kopia-executable", type=Path)
+            command.add_argument("--timeout-seconds", type=int, default=1800)
+        if action == "retention-clearance":
+            command.add_argument("--preview-hash", required=True)
+            command.add_argument("--authorization-reference", required=True)
+            command.add_argument("--confirmed-no-business-references", action="store_true", required=True)
         if action == "retire":
             command.add_argument("--clearance", type=Path, required=True)
         if action == "release-local-baseline":
@@ -344,8 +364,13 @@ def run(args, *, credentials_override=None):
                 return epoch.restore(epoch.root / args.target, sequence=args.sequence, commit_id=args.commit_id)
         case "retention-preview":
             from .storage_v5_retention import plan
-            return plan(epoch, args.restore_proof, epoch_id=args.epoch_id,
-                        daily=args.keep_daily, weekly=args.keep_weekly, monthly=args.keep_monthly)
+            if not getattr(args, "repository_wide", False):
+                return plan(epoch, args.restore_proof, epoch_id=args.epoch_id,
+                            daily=args.keep_daily, weekly=args.keep_weekly, monthly=args.keep_monthly)
+        case "retention-clearance":
+            from .storage_v52_retention import issue_clearance
+            with budget.admit(peak=1024**2, final=1024**2):
+                return issue_clearance(epoch, args.preview_hash, args.authorization_reference)
         case "place-retention-hold":
             from .storage_v5_retention import hold_recovery_point
             with budget.admit(peak=1024**2, final=1024**2):
@@ -361,6 +386,9 @@ def run(args, *, credentials_override=None):
         # switch or reject an unexpected cycle. Do not mask it as "not due".
         if plan["epoch_id"] == args.expected_epoch_id and not plan["due"]:
             return {**plan, "outcome": "NOT_DUE"}
+    if getattr(args, "repository_wide", False):
+        if args.epoch_id or not all((args.repository, args.repository_id, args.kopia_executable)):
+            raise RecoveryError("V52_RETENTION_REPOSITORY_ARGUMENTS_INVALID")
     config = backend_config(args, scope)
     credentials = credentials_override or BackendCredentials.from_environment("filesystem")
     workspace = scope / f"kopia-session-{uuid.uuid4().hex}"
@@ -370,6 +398,23 @@ def run(args, *, credentials_override=None):
 
     # Cache caps do not cover all indexes and packs. Reserve additional workspace.
     overhead = 192 * 1024**2
+    if getattr(args, "repository_wide", False):
+        from .storage_v52_retention import StorageRetentionCoordinator
+
+        with budget.admit(peak=overhead, final=overhead) as lease, session_cleanup():
+            backend.connect(readonly=args.v5_action == "retention-preview")
+            coordinator = StorageRetentionCoordinator(epoch, backend, daily=args.keep_daily,
+                                                      weekly=args.keep_weekly, monthly=args.keep_monthly)
+            if args.v5_action == "retention-preview":
+                result = coordinator.preview(args.restore_proof)
+            else:
+                clearance_path = safe_path(args.clearance)
+                if not clearance_path.is_relative_to(scope):
+                    raise RecoveryError("V5_RETIREMENT_CLEARANCE_OUTSIDE_SCOPE")
+                result = coordinator.retire(read_json(clearance_path), args.restore_proof,
+                                            failpoint=lambda _: lease.check())
+            cache = _finish_kopia(backend, scope, workspace, lease)
+        return {"status": "PASS", **result, "session_cache": cache}
     if args.v5_action in {"journal-release-preview", "release-local-journal", "restore-operation-index"}:
         with budget.admit(peak=overhead, final=overhead) as lease, session_cleanup():
             backend.connect(readonly=True)
@@ -426,13 +471,26 @@ def run(args, *, credentials_override=None):
                     lease.check()
             result = rotate(epoch, backend, expected_epoch_id=args.expected_epoch_id,
                             max_upload_bytes=upload_limit, failpoint=checkpoint, staged_predecessor=staged,
-                            migration=migration)
+                            migration=migration, fingerprint_v2=getattr(args, "fingerprint_v2", False))
             cache = _finish_kopia(backend, scope, workspace, lease)
         return {**result, "capacity": {**lease.current, "observed_peak_bytes": lease.observed_peak_bytes,
                                       "admitted_peak_bytes": lease.admission["projected_peak_bytes"]},
                 "reused_staged_baseline": staged is not None, "full_source_scan": args.allow_full_source_scan,
                 "session_cache": cache}
+    if args.v5_action == "maintenance" and getattr(args, "lifecycle_v52", False):
+        from .storage_v52_maintenance import StorageMaintenanceManager
+        from .storage_v52_retention import StorageRetentionCoordinator
+
+        retention = StorageRetentionCoordinator(epoch, backend, daily=args.keep_daily,
+                                                weekly=args.keep_weekly, monthly=args.keep_monthly)
+        with session_cleanup():
+            manager = StorageMaintenanceManager(epoch, backend, retention, proof_files=args.restore_proof)
+            result = manager.run(native_defaults=args.native_defaults)
+            cache = _close_kopia_session(backend, scope, workspace)
+        return {**result, "session_cache": cache}
     if args.v5_action == "maintenance":
+        if (epoch.root / "retention-v52").is_dir():
+            raise RecoveryError("V52_MAINTENANCE_LIFECYCLE_REQUIRED")
         archive_bytes = measure(Path(config.repository_path)).charged_bytes
         with budget.admit(peak=archive_bytes + overhead, final=archive_bytes + overhead) as lease, session_cleanup():
             backend.connect()
@@ -481,7 +539,8 @@ def run(args, *, credentials_override=None):
                                   failpoint=lambda _: lease.check(),
                                   max_target_bytes=None if replay is None else receipt["baseline_bytes"] + replay,
                                   capacity_probe=None if replay is None else check_during_replay,
-                                  with_fingerprints=getattr(args, "with_fingerprints", False))
+                                  with_fingerprints=getattr(args, "with_fingerprints", False),
+                                  fingerprint_v2=getattr(args, "fingerprint_v2", False))
         cache = _finish_kopia(backend, scope, workspace, lease)
     return {**result, "session_cache": cache,
             "capacity": {**lease.current, "observed_peak_bytes": lease.observed_peak_bytes,

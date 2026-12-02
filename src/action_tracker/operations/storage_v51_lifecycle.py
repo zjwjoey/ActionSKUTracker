@@ -33,18 +33,25 @@ def fingerprints(db):
     return result
 
 
-def close_cycle(epoch, prior, baseline, entries, live, archived):
+def close_cycle(epoch, prior, baseline, entries, live, archived, *, fingerprint_v2=False):
     file = epoch.archive / f"closed-cycle-{prior['sequence']}.json"
     expected = {"contract": CLOSED, "tip": prior, "baseline": baseline,
                 "checkpoints": [baseline["head"], *(state for _, state in entries)],
                 "archive_hash": archived["document_sha256"]}
+    if fingerprint_v2:
+        from .storage_v52_fingerprint import CONTRACT, fingerprints_v2
+
+        expected["fingerprint_contract"] = CONTRACT
     if file.exists():
         witness = validate_seal(read_json(safe_path(file)), CLOSED)
         if any(witness[key] != value for key, value in expected.items()):
             raise RecoveryError("V51_CLOSED_WITNESS_MISMATCH")
+        if witness.get("fingerprint_contract") != expected.get("fingerprint_contract"):
+            raise RecoveryError("V52_CLOSED_FINGERPRINT_CONTRACT_CHANGED")
         require_file(epoch.log, witness["local_journal_sha256"])
         return witness
-    witness = seal({**expected, "fingerprints": fingerprints(live),
+    computed = fingerprints_v2(live) if fingerprint_v2 else fingerprints(live)
+    witness = seal({**expected, "fingerprints": computed,
                     "local_journal_sha256": sha256_file(epoch.log),
                     "local_journal_bytes": epoch.log.stat().st_size})
     write_immutable(file, witness)

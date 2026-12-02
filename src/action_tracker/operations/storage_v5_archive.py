@@ -184,7 +184,7 @@ def archive_epoch(epoch: Epoch, backend: BackupBackend, *, upload_limit_bytes: i
 def restore_archived(epoch: Epoch, backend: BackupBackend, receipt: dict, target: Path, *,
                      sequence: int | None = None, commit_id: str | None = None,
                      failpoint=no_failpoint, max_target_bytes: int | None = None,
-                     capacity_probe=None, with_fingerprints=False) -> dict:
+                     capacity_probe=None, with_fingerprints=False, fingerprint_v2=False) -> dict:
     """Resolve and independently recover archived assets in a new isolated work area.
 
     The receipt must come from a retained source independent of the live
@@ -220,10 +220,14 @@ def restore_archived(epoch: Epoch, backend: BackupBackend, receipt: dict, target
     result = epoch.restore(target, sequence=sequence, commit_id=commit_id, expected_tip=receipt["tip"],
                            consume_archived_base=True, failpoint=failpoint,
                            max_target_bytes=max_target_bytes, capacity_probe=capacity_probe)
-    if with_fingerprints:
-        from .storage_v51_lifecycle import fingerprints
+    if with_fingerprints or fingerprint_v2:
+        if fingerprint_v2:
+            from .storage_v52_fingerprint import fingerprints_v2 as fingerprint
+        else:
+            from .storage_v51_lifecycle import fingerprints as fingerprint
         with read_database(target) as restored:
-            result["fingerprints"] = fingerprints(restored)
+            restored.execute("BEGIN")
+            result["fingerprints"] = fingerprint(restored)
         result["output_sha256"] = sha256_file(target)
         result["output_bytes"] = target.stat().st_size
     proof = seal({"contract": RESTORED, "receipt_sha256": receipt["document_sha256"],

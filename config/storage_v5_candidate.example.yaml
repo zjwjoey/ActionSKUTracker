@@ -22,6 +22,7 @@ storage_v5:
     max_unarchived_bytes: 268435456
     max_unarchived_age_hours: 24
     release_local_assets: true
+    fingerprint_v2: false
     replay_workspace_bytes: 100663296
     retry_policy:
       max_attempts: 5
@@ -32,3 +33,19 @@ storage_v5:
     max_log_bytes: 256000000
     max_transactions: 100
     max_replay_seconds: 300
+  retention:
+    enabled: false
+    auto_retire: false
+    keep_daily: 7
+    keep_weekly: 4
+    keep_monthly: 12
+    preserve_operation_index: true
+    preserve_schema_boundaries: true
+    require_clearance: true
+    restore_proofs: []
+  maintenance:
+    enabled: false
+    auto_run: false
+    min_interval_hours: 168
+    require_verified_retention: true
+    require_capacity_admission: true

@@ -47,6 +47,10 @@ class StorageArchiveCoordinator:
     def __init__(self, epoch, archive, rotation, execute):
         self.epoch = epoch
         self.execute = execute
+        self.repository_lifecycle = None
+        self.fingerprint_v2 = archive.get("fingerprint_v2", False)
+        if type(self.fingerprint_v2) is not bool:
+            raise RecoveryError("V52_FINGERPRINT_PROFILE_INVALID")
         self.archive = archive
         self.rotation = rotation
         self.max_count = _positive(archive, "max_unarchived_transactions", 100)
@@ -126,9 +130,10 @@ class StorageArchiveCoordinator:
         workspace.mkdir(exist_ok=True)
         proof = workspace / f"restore-proof-{tip['sequence']}.json"
         if not proof.exists():
+            mode = {"fingerprint_v2": True} if self.fingerprint_v2 else {"with_fingerprints": True}
             self.execute("restore-archive", Epoch(root, workspace, budget=self.epoch.budget),
                          receipt=receipt_file, sequence=tip["sequence"], target="restore-worker.sqlite3",
-                         replay_workspace_bytes=self.replay_bytes, with_fingerprints=True)
+                         replay_workspace_bytes=self.replay_bytes, **mode)
         release_worker_restore(root, workspace, workspace / "restore-worker.sqlite3", receipt, proof)
         return proof
 
@@ -220,7 +225,7 @@ class StorageArchiveCoordinator:
                 and read_json(safe_path(path))["tip"]["epoch_id"] != tip["epoch_id"]
                 for path in (epoch.root / "lifecycle-queue").glob("*.json"))
             if not pending and not interrupted_prefixes and not rotation["due"] and not unfinished_release:
-                return {**report, "state": "ARCHIVED"}
+                return self._after_archive(report) if self.repository_lifecycle else {**report, "state": "ARCHIVED"}
             due = force or bool(rotation["due"]) or count >= self.trigger_count or size >= self.trigger_bytes or age >= self.trigger_age
             if pending and not due:
                 return {**report, "state": "PENDING_ARCHIVE"}
@@ -261,6 +266,8 @@ class StorageArchiveCoordinator:
                 if rotation["due"] and not status["unarchived_transactions"]:
                     tip = status["journal_tip"]
                     options = dict(self.rotation)
+                    if self.fingerprint_v2:
+                        options["fingerprint_v2"] = True
                     if "SCHEMA_MIGRATION" not in rotation["due"]:
                         for name in ("migration_plan", "migration_sha256", "target_schema_sha256", "migration_workspace_bytes"):
                             options.pop(name, None)
@@ -281,6 +288,8 @@ class StorageArchiveCoordinator:
                                   unarchived_transactions=0, unarchived_bytes=0,
                                   oldest_unarchived_seconds=0, severity="NORMAL")
                 state = "PENDING_ARCHIVE" if report["unarchived_transactions"] else "ARCHIVED"
+                if state == "ARCHIVED" and self.repository_lifecycle:
+                    return self._after_archive(report)
                 return self._publish(**report, state=state, attempts=0)
             except Exception as error:
                 delay = min(self.max_delay, self.initial_delay * 2**(attempts - 1))
@@ -288,6 +297,15 @@ class StorageArchiveCoordinator:
                                      retry_at=now + delay, error_type=type(error).__name__,
                                      reason=str(error) if isinstance(error, (RecoveryError, BackendError, CapacityExceeded))
                                      else None)
+
+    def _after_archive(self, report):
+        try:
+            retention = self.repository_lifecycle(self.epoch)
+        except Exception as error:
+            retention = {"state": "LIFECYCLE_FAILED", "error_type": type(error).__name__,
+                         "reason": str(error) if isinstance(error, (RecoveryError, BackendError, CapacityExceeded))
+                         else None}
+        return self._publish(**report, state="ARCHIVED", attempts=0, repository_lifecycle=retention)
 
     def _severity(self, count, size, age):
         pressure = max(count / self.max_count, size / self.max_bytes, age / self.max_age)
@@ -332,7 +350,12 @@ def configured_coordinator(epoch, settings):
            or (key in strings and (not isinstance(value, str) or not value))
            or key not in numeric | strings for key, value in rotation.items()):
         raise RecoveryError("V51_ROTATION_PROFILE_INVALID")
-    return StorageArchiveCoordinator(epoch, archive, rotation, _executor(archive))
+    from .storage_v52_worker import configure_lifecycle
+
+    execute = _executor(archive)
+    coordinator = StorageArchiveCoordinator(epoch, archive, rotation, execute)
+    coordinator.repository_lifecycle = configure_lifecycle(epoch, settings, execute)
+    return coordinator
 
 
 def _executor(archive):
@@ -349,9 +372,11 @@ def _executor(archive):
             options = {key: value for key, value in options.items()
                        if action == "rotate" or key not in {"max_upload_bytes", "migration_workspace_bytes"}}
         for key, value in options.items():
-            arguments.append("--" + key.replace("_", "-"))
-            if value is not True:
-                arguments.append(str(value))
+            flag = "--" + key.replace("_", "-")
+            for element in value if isinstance(value, list) else [value]:
+                arguments.append(flag)
+                if element is not True:
+                    arguments.append(str(element))
         try:
             parsed = build_parser().parse_args(arguments)
         except SystemExit as error:
