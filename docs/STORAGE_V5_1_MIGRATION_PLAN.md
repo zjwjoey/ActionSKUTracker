@@ -16,3 +16,5 @@
 按入口定位时，`operations/entry.py`、`operations/registry.py`、`orchestrator/detail_retry.py`、`workflow_v2/runner.py` 和 `cli.py` 负责绑定现有候选恢复上下文。图片入库、导出同步、审批 Apply 与翻译 Worker 的 CLI 分支都有相应的绑定。对受管理数据库，未绑定的 `write_transaction` 拒绝写入。
 
 Workflow V2 的两处直接 SQLite 查询只读业务提交或西语字段。术语、记忆与解析器使用 `query_only` 缓存查询，仍需在正式账户隔离后确认文件访问方式。SQLite Backup API 的旧入口拒绝备份或替换受 V5 管理的数据库。迁移与角色切换在候选 CLI 的常规入口中被明确阻断，审批迁移由轮换链执行。历史独立脚本调用价格修订或其他正式写 API 时必须经过正式候选绑定，直接打开 SQLite 的外部进程靠 NTFS 约束。
+
+Windows 同一登录令牌在新建 NTFS 隔离夹具上进行双向核验。加拒绝权后 SQLite 只读查询成功，底层打开数据库用于写入和创建 WAL 边车均被拒绝，文件摘要保持。恢复夹具原 ACL 后 SQLite 写入通过。生产专用账户尚待部署时按本方案开通并验证，正式账户和 ACL 未修改。
