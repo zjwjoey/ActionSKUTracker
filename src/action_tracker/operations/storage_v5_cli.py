@@ -134,12 +134,14 @@ def inspect_epoch(epoch: Epoch):
             first_time = datetime.fromisoformat(unarchived["created_at"])
             lag_seconds = max(0, int((datetime.now(timezone.utc) - first_time).total_seconds()))
         archive_attempt = None
-        for path in sorted(epoch.archive.glob("attempt-*.started.json"), reverse=True):
+        for path in epoch.archive.glob("attempt-*.started.json"):
             started = validate_seal(read_json(safe_path(path)), ARCHIVE_ATTEMPT)
             sequence = started["tip"]["sequence"]
             if started["state"] != "STARTED" or started["tip"] not in checkpoints:
                 raise RecoveryError("ARCHIVE_ATTEMPT_NOT_ON_ACTIVE_CHAIN")
             if archive_sequence is not None and sequence <= archive_sequence:
+                continue
+            if archive_attempt is not None and started["time"] <= archive_attempt["started_at"]:
                 continue
             failed_path = path.with_name(path.name.removesuffix(".started.json") + ".failed.json")
             archive_attempt = {"state": "INTERRUPTED_OR_UNCONFIRMED", "sequence": sequence,
@@ -151,7 +153,6 @@ def inspect_epoch(epoch: Epoch):
                     raise RecoveryError("ARCHIVE_ATTEMPT_FAILURE_MISMATCH")
                 archive_attempt.update(state="FAILED", failed_at=failure["time"],
                                        error_type=failure["error_type"])
-            break
         return {"status": "PASS" if state == "CURRENT" else "BLOCKED", "state": state,
                 "baseline_id": manifest["baseline_id"], "baseline_sha256": manifest["sha256"],
                 "journal_tip": tip, "database_head": actual,

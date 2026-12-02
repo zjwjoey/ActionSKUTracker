@@ -149,10 +149,13 @@ def archive_epoch(epoch: Epoch, backend: BackupBackend, *, upload_limit_bytes: i
                                 "journal_sha256": sha256_file(sealed_log)})
             write_immutable(control, preparation)
 
-        attempt = f"attempt-{now().replace(':', '')}-{uuid4().hex}"
+        started_at = now()
+        # Keep room for the cycle, archive, and attempt filename on Windows.
+        stamp = started_at.split("+", 1)[0].replace("-", "").replace(":", "")
+        attempt = f"attempt-{stamp}-{uuid4().hex[:12]}"
         progress = {"contract": ARCHIVE_ATTEMPT, "tip": tip, "repository_id": rid}
         write_immutable(archive / f"{attempt}.started.json", seal(
-            {**progress, "state": "STARTED", "time": now()}))
+            {**progress, "state": "STARTED", "time": started_at}))
         try:
             uid = tip["epoch_id"]
             base_id = snapshot_verified(backend, epoch.base.parent, f"v5-base-{uid}", upload_limit_bytes,
