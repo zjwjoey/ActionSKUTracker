@@ -10,10 +10,13 @@ from .storage_v5_epoch import (
     inherited_operations, no_failpoint, now,
 )
 from .storage_v5_schema import SchemaMigration, apply_migration
+from .storage_v51_index import close_segment, segment_path
+from .storage_v51_lifecycle import close_cycle
 
 
 READY = "STORAGE_V5_ROTATION_READY_V1"
 INTENT = "STORAGE_V5_ROTATION_INTENT_V1"
+INDEX_ARCHIVE = "STORAGE_V51_OPERATION_ARCHIVE_V1"
 
 
 def rotation_due(epoch, *, max_age_hours, max_log_bytes, max_transactions,
@@ -56,6 +59,27 @@ def switch_head(db, successor):
                "tx_id=:tx_id,journal_hash=:journal_hash WHERE singleton=1", successor)
 
 
+def archive_operation_index(epoch, backend, index, rid, upload_limit):
+    receipt_path = epoch.root / "operation-index-receipts" / f"{index}.json"
+    source = segment_path(epoch.root, index)
+    if receipt_path.exists():
+        evidence = validate_seal(read_json(safe_path(receipt_path)), INDEX_ARCHIVE)
+        if (evidence["operation_index"] != index or evidence["repository_id"] != rid
+                or evidence["file_sha256"] != sha256_file(source)):
+            raise RecoveryError("V51_INDEX_ARCHIVE_RECEIPT_MISMATCH")
+        snapshot = backend.verify_snapshot(evidence["snapshot_id"])
+        if snapshot["status"] != "SNAPSHOT_VERIFIED" or snapshot["file_count"] != 1:
+            raise RecoveryError("V51_INDEX_ARCHIVE_NOT_VERIFIED")
+    else:
+        snapshot = snapshot_verified(backend, source.parent, f"v51-index-{index}", upload_limit,
+                                     resume_only=False)
+        evidence = seal({"contract": INDEX_ARCHIVE, "operation_index": index,
+                         "repository_id": rid, "snapshot_id": snapshot, "file_sha256": sha256_file(source),
+                         "bytes": source.stat().st_size})
+        write_immutable(receipt_path, evidence)
+    return evidence["document_sha256"]
+
+
 def build_baseline(epoch, baseline, prior, successor, failpoint, migration=None):
     baseline.parent.mkdir(exist_ok=True)
     with read_database(epoch.database) as source, connection(baseline, new=not baseline.exists()) as dest:
@@ -79,9 +103,10 @@ def build_journal(epoch, output, manifest, operations):
     with connection(output, new=not output.exists()) as db:
         if not db.execute("SELECT 1 FROM main.sqlite_schema").fetchone():
             db.executescript("BEGIN IMMEDIATE;\n" + JOURNAL_DDL)
-            db.execute("CREATE TABLE previous_operations(operation_key TEXT PRIMARY KEY,tx_id TEXT NOT NULL,"
-                       "sequence INTEGER NOT NULL) STRICT")
-            db.executemany("INSERT INTO previous_operations VALUES(?,?,?)", operations)
+            if operations is not None:
+                db.execute("CREATE TABLE previous_operations(operation_key TEXT PRIMARY KEY,tx_id TEXT NOT NULL,"
+                           "sequence INTEGER NOT NULL) STRICT")
+                db.executemany("INSERT INTO previous_operations VALUES(?,?,?)", operations)
             db.execute("INSERT INTO epoch_info VALUES(1,?)", (canonical(manifest).decode("ascii"),))
             db.commit()
         stored, entries, pending = epoch.verified_chain(db)
@@ -220,21 +245,46 @@ def rotate(epoch, backend, *, expected_epoch_id, max_upload_bytes, failpoint=no_
         ):
             raise RecoveryError("ROTATION_STAGED_CAPACITY_FILE_CHANGED")
         root.mkdir(parents=True, exist_ok=True)
+        built = root / "baseline-proof.json"
+        staged_manifest = read_json(safe_path(built)) if built.exists() else None
+        operations = None
+        if staged_manifest and "operation_index" not in staged_manifest:
+            # Complete a rotation staged by V5 in its original journal format.
+            operations = sorted(inherited + [
+                [sha([item["task_id"], item["run_id"], item["batch_id"]]), item["tx_id"], item["sequence"]]
+                for item, _ in entries
+            ])
+            index_fields = {"operations_hash": sha(operations)}
+            anchor = sha(["STORAGE_V5_ROTATION", prior, new_id])
+            closure = {}
+        else:
+            index = close_segment(epoch.root, manifest, entries, inherited, prior)
+            index_fields = {"operation_index": index, "operations_hash": index}
+            anchor = sha(["STORAGE_V51_ROTATION", prior, new_id, index])
+            closure = {"closed_cycle_hash": close_cycle(
+                epoch, prior, manifest, entries, live, predecessor)["document_sha256"]}
         successor = {**prior, "epoch_id": new_id, "sequence": 0, "tx_id": "baseline",
-                     "journal_hash": sha(["STORAGE_V5_ROTATION", prior, new_id])}
+                     "journal_hash": anchor}
         if migration is not None:
             successor["schema_hash"] = migration.target_schema_hash
         intent = seal({"contract": INTENT, "prior_head": prior, "next_head": successor,
-                       "predecessor_receipt_hash": predecessor["document_sha256"], "repository_id": rid, **identity})
+                       "predecessor_receipt_hash": predecessor["document_sha256"], "repository_id": rid,
+                       **identity, **closure})
         ready_path = root / "ready.json"
         write_immutable(root / "intent.json", intent)
+        index_evidence = {}
+        if "operation_index" in index_fields:
+            index_evidence = {"index_archive_hash": archive_operation_index(
+                epoch, backend, index_fields["operation_index"], rid, max_upload_bytes)}
         files = []
         if ready_path.exists():
             ready = validate_seal(read_json(safe_path(ready_path)), READY)
             receipt = validate_seal(read_json(safe_path(root / "archive" / "receipt-0.json")), ARCHIVED)
             if (ready["next_head"] != successor or ready["prior_head"] != prior
                     or ready["archive_receipt_hash"] != receipt["document_sha256"]
-                    or ready.get("schema_migration") != identity.get("schema_migration")):
+                    or ready.get("schema_migration") != identity.get("schema_migration")
+                    or ready.get("index_archive_hash") != index_evidence.get("index_archive_hash")
+                    or ready.get("closed_cycle_hash") != closure.get("closed_cycle_hash")):
                 raise RecoveryError("ROTATION_READY_PROOF_MISMATCH")
             require_file(root / "baseline" / "baseline.sqlite3", receipt["baseline_sha256"])
             require_file(root / "journal.sqlite3", ready["active_journal_sha256"])
@@ -243,23 +293,17 @@ def rotate(epoch, backend, *, expected_epoch_id, max_upload_bytes, failpoint=no_
                     raise RecoveryError("ROTATION_READY_ARCHIVE_UNVERIFIED")
         else:
             baseline = root / "baseline" / "baseline.sqlite3"
-            operations = inherited + [
-                [sha([item["task_id"], item["run_id"], item["batch_id"]]), item["tx_id"], item["sequence"]]
-                for item, _ in entries
-            ]
-            operations.sort()
-            built = root / "baseline-proof.json"
             archived = root / "archive" / "receipt-0.json"
             if not built.exists():
                 build_baseline(epoch, baseline, prior, successor, failpoint, migration)
                 next_manifest = {"baseline_id": sha([new_id, "baseline"])[:32], "head": successor,
                                  "sha256": sha256_file(baseline), "bytes": baseline.stat().st_size,
-                                 "previous": prior, "operations_hash": sha(operations), "verified_at": now()}
+                                 "previous": prior, "verified_at": now(), **index_fields}
                 write_immutable(built, next_manifest)
             else:
-                next_manifest = read_json(safe_path(built))
+                next_manifest = staged_manifest
                 if (next_manifest["head"] != successor or next_manifest["previous"] != prior
-                        or next_manifest["operations_hash"] != sha(operations)):
+                        or any(next_manifest.get(key) != value for key, value in index_fields.items())):
                     raise RecoveryError("ROTATION_STAGED_BASELINE_MISMATCH")
             journal = root / "journal.sqlite3"
             build_journal(epoch, journal, next_manifest, operations)
@@ -289,7 +333,7 @@ def rotate(epoch, backend, *, expected_epoch_id, max_upload_bytes, failpoint=no_
             files = [restored_journal]
             ready = seal({"contract": READY, "prior_head": prior, "next_head": successor,
                           "archive_receipt_hash": receipt["document_sha256"], "repository_id": rid,
-                          "active_journal_sha256": sha256_file(journal), **identity})
+                          "active_journal_sha256": sha256_file(journal), **identity, **index_evidence, **closure})
             write_immutable(ready_path, ready)
         # Once the proof is durable, release only the two independently
         # restored files in this attempt. Its archive and local base remain.

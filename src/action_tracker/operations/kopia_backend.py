@@ -63,8 +63,9 @@ class BackendConfig:
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
                 raise BackendError("KOPIA_RUNTIME_LIMIT_INVALID")
-        for value in (self.content_cache_limit_mib, self.metadata_cache_limit_mib):
-            if value is not None and (type(value) is not int or not 1 <= value <= 1024):
+        content_floor = 0 if self.provider in {"filesystem", "local"} else 1
+        for value, minimum in ((self.content_cache_limit_mib, content_floor), (self.metadata_cache_limit_mib, 1)):
+            if value is not None and (type(value) is not int or not minimum <= value <= 1024):
                 raise BackendError("KOPIA_CACHE_LIMIT_INVALID")
         if self.endpoint:
             endpoint_host(self.endpoint)

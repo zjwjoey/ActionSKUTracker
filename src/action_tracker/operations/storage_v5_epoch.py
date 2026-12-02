@@ -24,6 +24,7 @@ from .storage_lifecycle import require_candidate
 from .storage_v5_changes import (
     HEAD_TABLE, Capture, canonical, replay_deltas, schema_hash, sha, verify_boundary,
 )
+from .storage_v51_index import find_operation
 
 
 HEAD_DDL = f"""CREATE TABLE {HEAD_TABLE} (
@@ -179,6 +180,7 @@ class Epoch:
         if type(transaction_reservation) is not int or transaction_reservation <= 0:
             raise RecoveryError("RECOVERY_RESERVATION_INVALID")
         self.budget = budget
+        self.coordinator = None
         self.transaction_reservation = transaction_reservation
         self.database = self.root / "working.sqlite3"
         self.lock = self.root / "epoch.lock"
@@ -295,7 +297,16 @@ class Epoch:
         manifest = json.loads(meta[0])
         if canonical(manifest).decode("ascii") != meta[0]:
             raise RecoveryError("JOURNAL_MANIFEST_NOT_CANONICAL")
-        if "operations_hash" in manifest and sha(inherited_operations(log)) != manifest["operations_hash"]:
+        if "operation_index" in manifest:
+            from .storage_v51_index import segment_path
+            index = manifest["operation_index"]
+            segment_path(self.root, index)
+            anchor = manifest["head"]
+            if (manifest["operations_hash"] != index or inherited_operations(log)
+                    or anchor["journal_hash"] != sha(["STORAGE_V51_ROTATION", manifest["previous"],
+                                                       anchor["epoch_id"], index])):
+                raise RecoveryError("V51_OPERATION_INDEX_MANIFEST_MISMATCH")
+        elif "operations_hash" in manifest and sha(inherited_operations(log)) != manifest["operations_hash"]:
             raise RecoveryError("JOURNAL_PREDECESSOR_OPERATIONS_HASH_MISMATCH")
         cursor = manifest["head"]
         entries = []
@@ -355,6 +366,15 @@ class Epoch:
 
     @contextmanager
     def transaction(self, *, task_id: str, run_id: str, batch_id: str, failpoint=no_failpoint):
+        if self.coordinator is not None:
+            self.coordinator.before_write()
+        with self._transaction(task_id=task_id, run_id=run_id, batch_id=batch_id, failpoint=failpoint) as db:
+            yield db
+        if self.coordinator is not None:
+            self.coordinator.after_write()
+
+    @contextmanager
+    def _transaction(self, *, task_id: str, run_id: str, batch_id: str, failpoint):
         if any(not isinstance(value, str) or not value for value in (task_id, run_id, batch_id)):
             raise RecoveryError("MISSING_TASK_IDENTITY")
         reservation = self.transaction_reservation
@@ -371,9 +391,15 @@ class Epoch:
             committed = receipt_written = False
             try:
                 self.reconcile(db, log)
-                _, existing, _ = self.verified_chain(log)
+                manifest, existing, _ = self.verified_chain(log)
+                if self.coordinator is not None:
+                    self.coordinator.check_locked(log, manifest, existing)
                 inherited = inherited_operations(log)
                 operation_key = sha([task_id, run_id, batch_id])
+                closed = find_operation(self.root, manifest.get("operation_index"),
+                                        manifest["head"]["database_id"], operation_key)
+                if closed is not None:
+                    raise TransactionAlreadyCommitted(*closed)
                 for key, tx_id, sequence in inherited:
                     if key == operation_key:
                         raise TransactionAlreadyCommitted(tx_id, sequence)
@@ -403,6 +429,8 @@ class Epoch:
                 }
                 digest = sha(payload)
                 compressed = zlib.compress(canonical(payload))
+                if self.coordinator is not None:
+                    self.coordinator.check_locked(log, manifest, existing, extra_bytes=len(compressed))
                 if lease:
                     lease.check(additional=3 * len(compressed) + 1024**2)
                 log.execute("INSERT INTO transactions VALUES(?,?,'PREPARED',?,?,NULL)",

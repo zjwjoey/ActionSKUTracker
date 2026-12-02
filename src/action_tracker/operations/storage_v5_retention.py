@@ -74,6 +74,7 @@ def release_local_baseline(epoch, backend, receipt_path, proof_path):
 def _verified_cycle(epoch, selected_epoch_id):
     """Follow committed handoffs from the live HEAD to a retained cycle."""
     from .storage_v5_rotation import INTENT, READY
+    from .storage_v51_lifecycle import CLOSED, PREVIEW, RELEASED
 
     if selected_epoch_id is not None and not re.fullmatch(r"[0-9a-f]{32}", selected_epoch_id):
         raise RecoveryError("V5_RETENTION_EPOCH_ID_INVALID")
@@ -81,13 +82,34 @@ def _verified_cycle(epoch, selected_epoch_id):
         witness = head(db)
     generation = epoch.generation
     visited = set()
+    closed_hash = None
     while True:
         if witness["epoch_id"] in visited:
             raise RecoveryError("V5_RETENTION_CYCLE_LOOP")
         visited.add(witness["epoch_id"])
-        with read_database(safe_path(generation / "journal.sqlite3")) as log:
-            baseline, entries, pending = epoch.verified_chain(log)
-        checkpoints = [baseline["head"], *(checkpoint for _, checkpoint in entries)]
+        archive = generation / "archive"
+        journal = safe_path(generation / "journal.sqlite3", file=False)
+        closure = None
+        if closed_hash:
+            closure = validate_seal(read_json(safe_path(archive / f"closed-cycle-{witness['sequence']}.json")), CLOSED)
+            if closure["document_sha256"] != closed_hash or closure["tip"] != witness:
+                raise RecoveryError("V51_CLOSED_CYCLE_LINK_MISMATCH")
+        if journal.is_file():
+            with read_database(safe_path(journal)) as log:
+                baseline, entries, pending = epoch.verified_chain(log)
+            checkpoints = [baseline["head"], *(checkpoint for _, checkpoint in entries)]
+        else:
+            if closure is None:
+                raise RecoveryError("V51_CLOSED_CYCLE_LINK_MISSING")
+            intent = validate_seal(read_json(safe_path(archive / "local-journal-release-intent.json")), PREVIEW)
+            if intent["closed_cycle_hash"] != closed_hash or intent["tip"] != witness:
+                raise RecoveryError("V51_CLOSED_CYCLE_LINK_MISMATCH")
+            finished = archive / "local-journal-released.json"
+            if finished.exists():
+                done = validate_seal(read_json(safe_path(finished)), RELEASED)
+                if done["preview_hash"] != intent["document_sha256"]:
+                    raise RecoveryError("V51_LOCAL_RELEASE_RECEIPT_MISMATCH")
+            baseline, checkpoints, pending = closure["baseline"], closure["checkpoints"], None
         if pending or checkpoints[-1] != witness:
             raise RecoveryError("V5_RETENTION_ACTIVE_CHAIN_UNRESOLVED")
         if selected_epoch_id in {None, witness["epoch_id"]}:
@@ -100,6 +122,7 @@ def _verified_cycle(epoch, selected_epoch_id):
         if (ready["prior_head"] != previous or ready["next_head"] != baseline["head"]
                 or rotation["prior_head"] != previous or rotation["next_head"] != baseline["head"]
                 or rotation["repository_id"] != ready["repository_id"]
+                or rotation.get("closed_cycle_hash") != ready.get("closed_cycle_hash")
                 or not re.fullmatch(r"[0-9a-f]{32}", previous["epoch_id"])):
             raise RecoveryError("V5_RETENTION_ROTATION_HANDOFF_MISMATCH")
         generation = safe_path(epoch.root / "cycles" / previous["epoch_id"], file=False)
@@ -111,6 +134,7 @@ def _verified_cycle(epoch, selected_epoch_id):
                 or retained["document_sha256"] != rotation["predecessor_receipt_hash"]):
             raise RecoveryError("V5_RETENTION_PREDECESSOR_NOT_BOUND")
         witness = previous
+        closed_hash = rotation.get("closed_cycle_hash")
 
 
 def plan(epoch, proof_files, *, daily=7, weekly=4, monthly=12, epoch_id=None):
@@ -264,7 +288,14 @@ def retire(epoch, backend, clearance, proof_files, *, daily=7, weekly=4, monthly
         if stage.exists():
             require_file(stage, old["journal_sha256"])
         elif not intent_path.exists():
-            raise RecoveryError("V5_RETIREMENT_STAGE_MISSING")
+            from .storage_v51_lifecycle import PREVIEW, RELEASED
+
+            release = validate_seal(read_json(safe_path(archive / "local-journal-released.json")), RELEASED)
+            preview = validate_seal(read_json(safe_path(archive / "local-journal-release-intent.json")), PREVIEW)
+            if (release["preview_hash"] != preview["document_sha256"]
+                    or not any(item["sequence"] == sequence and item["sha256"] == old["journal_sha256"]
+                               for item in preview["prefix_stages"])):
+                raise RecoveryError("V5_RETIREMENT_STAGE_MISSING")
         present = any(item["snapshot_id"] == snapshot_id for item in backend.list_snapshots())
         if not present and not intent_path.exists():
             raise RecoveryError("V5_RETIREMENT_UNKNOWN_DELETION")

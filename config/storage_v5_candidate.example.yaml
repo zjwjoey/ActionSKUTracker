@@ -9,3 +9,26 @@ storage_v5:
   workspace: F:/ai文件/CodexStorage/work/ActionV5Candidate/task-REPLACE
   limit_bytes: 10000000000
   transaction_reservation_bytes: 67108864
+  archive:
+    enabled: false
+    repository: F:/ai文件/CodexStorage/work/ActionV5Candidate/repository
+    repository_id: REPLACE_WITH_VERIFIED_REPOSITORY_ID
+    kopia_executable: F:/ai文件/CodexStorage/work/kopia/kopia.exe
+    password_file: F:/ai文件/CodexStorage/work/ActionV5Candidate/private/password.dpapi
+    trigger_transactions: 20
+    trigger_bytes: 8388608
+    trigger_age_seconds: 900
+    max_unarchived_transactions: 100
+    max_unarchived_bytes: 268435456
+    max_unarchived_age_hours: 24
+    release_local_assets: true
+    replay_workspace_bytes: 100663296
+    retry_policy:
+      max_attempts: 5
+      initial_backoff_seconds: 30
+      max_backoff_seconds: 1800
+  rotation:
+    max_age_hours: 24
+    max_log_bytes: 256000000
+    max_transactions: 100
+    max_replay_seconds: 300

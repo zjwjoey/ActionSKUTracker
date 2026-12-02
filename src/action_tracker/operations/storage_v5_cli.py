@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from time import monotonic
 from pathlib import Path
@@ -21,6 +23,9 @@ from .storage_v5_epoch import Epoch, RecoveryError, epoch_lock, head
 from .storage_v5_schema import SchemaMigration
 
 
+log = logging.getLogger(__name__)
+
+
 def register(subcommands):
     parser = subcommands.add_parser("storage-v5", help="V5 隔离候选管理")
     parser.add_argument("--scope", type=Path, required=True)
@@ -31,7 +36,8 @@ def register(subcommands):
     capacity.add_argument("--final-bytes", type=int, default=0)
     for action in ("initialize", "check", "restore", "archive", "restore-archive", "retention-preview",
                    "maintenance", "rotation-plan", "rotate", "retire", "release-local-baseline",
-                   "place-retention-hold"):
+                   "place-retention-hold", "journal-release-preview", "release-local-journal",
+                   "worker-run", "restore-operation-index"):
         command = commands.add_parser(action)
         command.add_argument("--workspace", type=Path, required=True)
         if action == "initialize":
@@ -41,16 +47,32 @@ def register(subcommands):
             selector = command.add_mutually_exclusive_group(required=True)
             selector.add_argument("--sequence", type=int)
             selector.add_argument("--commit-id")
-        if action in {"archive", "restore-archive", "maintenance", "rotate", "retire", "release-local-baseline"}:
+        if action in {"archive", "restore-archive", "maintenance", "rotate", "retire", "release-local-baseline",
+                      "journal-release-preview", "release-local-journal", "restore-operation-index"}:
             command.add_argument("--repository", type=Path, required=True)
             command.add_argument("--repository-id", required=True)
             command.add_argument("--kopia-executable", type=Path, required=True)
             command.add_argument("--timeout-seconds", type=int, default=1800)
         if action == "archive":
-            command.add_argument("--resume-only", action="store_true")
+            archive_mode = command.add_mutually_exclusive_group()
+            archive_mode.add_argument("--resume-only", action="store_true")
+            archive_mode.add_argument("--finish-pending", action="store_true")
         if action == "restore-archive":
             command.add_argument("--receipt", type=Path, required=True)
             command.add_argument("--replay-workspace-bytes", type=int)
+            command.add_argument("--with-fingerprints", action="store_true")
+        if action in {"journal-release-preview", "release-local-journal"}:
+            command.add_argument("--epoch-id", required=True)
+            command.add_argument("--independent-restore-proof", type=Path, required=True)
+        if action == "release-local-journal":
+            command.add_argument("--preview-hash", required=True)
+        if action == "worker-run":
+            command.add_argument("--profile", type=Path, required=True)
+            command.add_argument("--force", action="store_true")
+            command.add_argument("--reset-retry", action="store_true")
+            command.add_argument("--validate-only", action="store_true")
+        if action == "restore-operation-index":
+            command.add_argument("--index-sha256", required=True)
         if action in {"retention-preview", "retire"}:
             command.add_argument("--restore-proof", action="append", default=[], type=Path)
             command.add_argument("--keep-daily", type=int, default=7)
@@ -104,6 +126,8 @@ def inspect_epoch(epoch: Epoch):
                 raise RecoveryError("ARCHIVE_RECEIPT_NOT_ON_ACTIVE_CHAIN")
             archive_sequence = max(archive_sequence or 0, sequence)
         lag_count = tip["sequence"] - (archive_sequence or 0)
+        lag_bytes = log.execute("SELECT coalesce(sum(length(payload)),0) FROM transactions "
+                                "WHERE state='COMMITTED' AND sequence>?", (archive_sequence or 0,)).fetchone()[0]
         lag_seconds = None
         if lag_count:
             unarchived = entries[archive_sequence or 0][0]
@@ -133,6 +157,7 @@ def inspect_epoch(epoch: Epoch):
                 "journal_tip": tip, "database_head": actual,
                 "last_archived_sequence": archive_sequence,
                 "unarchived_transactions": lag_count, "oldest_unarchived_seconds": lag_seconds,
+                "unarchived_bytes": lag_bytes,
                 "archive_attempt": archive_attempt}
 
 
@@ -145,7 +170,7 @@ def backend_config(args, scope: Path):
         raise RecoveryError("V5_KOPIA_TIMEOUT_OUTSIDE_RANGE")
     return BackendConfig(enabled=True, repository_path=str(repository), cli_path=str(cli),
                          expected_repository_id=args.repository_id, timeout_seconds=args.timeout_seconds,
-                         content_cache_limit_mib=64, metadata_cache_limit_mib=32)
+                         content_cache_limit_mib=0, metadata_cache_limit_mib=32)
 
 
 def verify_scope(path: Path):
@@ -185,6 +210,9 @@ def configured_candidate(cfg: dict, database: Path):
                   transaction_reservation=settings.get("transaction_reservation_bytes", 64 * 1024**2))
     if database.resolve() != epoch.database:
         raise RecoveryError("V5_CONFIGURED_DATABASE_IDENTITY_MISMATCH")
+    if "archive" in settings:
+        from .storage_v51_worker import configured_coordinator
+        epoch.coordinator = configured_coordinator(epoch, settings)
     return epoch
 
 
@@ -246,7 +274,21 @@ def _finish_kopia(backend, scope, workspace, lease):
     return release
 
 
-def run(args):
+@contextmanager
+def _cleanup_kopia_failure(backend, scope, workspace):
+    try:
+        yield
+    except BaseException:
+        try:
+            release = _close_kopia_session(backend, scope, workspace)
+            if release["status"] == "RETAINED_FOR_REVIEW":
+                log.warning("Kopia session cache retained for isolated review")
+        except Exception as error:
+            log.warning("Kopia session cleanup did not finish: %s", type(error).__name__)
+        raise
+
+
+def run(args, *, credentials_override=None):
     scope = verify_scope(args.scope)
     budget = Budget(scope, limit=args.limit_bytes)
     if args.v5_action == "capacity":
@@ -264,6 +306,33 @@ def run(args):
             migration = SchemaMigration.load(args.migration_plan, scope, args.migration_sha256,
                                              args.target_schema_sha256)
     match args.v5_action:
+        case "worker-run":
+            import yaml
+            from .storage_v51_worker import configured_coordinator
+
+            profile = safe_path(args.profile)
+            if not profile.is_relative_to(scope):
+                raise RecoveryError("V51_ARCHIVE_PROFILE_OUTSIDE_SCOPE")
+            config = yaml.safe_load(profile.read_text(encoding="utf-8-sig"))
+            settings = config.get("storage_v5") if isinstance(config, dict) else None
+            if (not isinstance(settings, dict) or settings.get("enabled") is not True
+                    or settings.get("mode") != "isolated-candidate"):
+                raise RecoveryError("V51_ARCHIVE_PROFILE_NOT_ENABLED")
+            for key, actual in (("scope", scope), ("workspace", epoch.root)):
+                if key in settings and (not isinstance(settings[key], str)
+                                        or safe_path(Path(settings[key]), file=False) != actual):
+                    raise RecoveryError("V51_ARCHIVE_PROFILE_SCOPE_MISMATCH")
+            profile_limit = settings.get("limit_bytes", TEN_GB)
+            if type(profile_limit) is not int or not 0 < profile_limit <= TEN_GB:
+                raise RecoveryError("V51_ARCHIVE_PROFILE_LIMIT_INVALID")
+            epoch.budget = Budget(scope, limit=min(budget.limit, profile_limit))
+            coordinator = configured_coordinator(epoch, settings)
+            if coordinator is None:
+                raise RecoveryError("V51_ARCHIVE_PROFILE_NOT_ENABLED")
+            if args.validate_only:
+                return {"status": "PASS", "mode": "isolated-candidate", "worker": "CONFIGURED"}
+            report = coordinator.tick(force=args.force, reset_retry=args.reset_retry)
+            return {"status": "PASS" if report["state"] in {"ARCHIVED", "PENDING_ARCHIVE"} else "BLOCKED", **report}
         case "initialize":
             return {"status": "PASS", "baseline": epoch.initialize(database_id=args.database_id)}
         case "check":
@@ -292,15 +361,30 @@ def run(args):
         if plan["epoch_id"] == args.expected_epoch_id and not plan["due"]:
             return {**plan, "outcome": "NOT_DUE"}
     config = backend_config(args, scope)
-    credentials = BackendCredentials.from_environment("filesystem")
+    credentials = credentials_override or BackendCredentials.from_environment("filesystem")
     workspace = scope / f"kopia-session-{uuid.uuid4().hex}"
     backend = KopiaBackend(config, credentials, workspace)
+    def session_cleanup():
+        return _cleanup_kopia_failure(backend, scope, workspace)
+
     # Cache caps do not cover all indexes and packs. Reserve additional workspace.
     overhead = 192 * 1024**2
+    if args.v5_action in {"journal-release-preview", "release-local-journal", "restore-operation-index"}:
+        with budget.admit(peak=overhead, final=overhead) as lease, session_cleanup():
+            backend.connect(readonly=True)
+            if args.v5_action == "restore-operation-index":
+                from .storage_v51_index import recover_segment
+                result = recover_segment(epoch, backend, args.index_sha256)
+            else:
+                from .storage_v51_lifecycle import release_local_journal
+                result = release_local_journal(epoch, backend, args.epoch_id, args.independent_restore_proof,
+                                               preview_hash=getattr(args, "preview_hash", None))
+            cache = _finish_kopia(backend, scope, workspace, lease)
+        return {"status": "PASS", "receipt": result, "session_cache": cache}
     if args.v5_action == "release-local-baseline":
         from .storage_v5_retention import release_local_baseline
 
-        with budget.admit(peak=overhead, final=overhead) as lease:
+        with budget.admit(peak=overhead, final=overhead) as lease, session_cleanup():
             backend.connect(readonly=True)
             result = release_local_baseline(epoch, backend, args.prior_receipt, args.independent_restore_proof)
             cache = _finish_kopia(backend, scope, workspace, lease)
@@ -310,7 +394,7 @@ def run(args):
         clearance_path = safe_path(args.clearance)
         if not clearance_path.is_relative_to(scope):
             raise RecoveryError("V5_RETIREMENT_CLEARANCE_OUTSIDE_SCOPE")
-        with budget.admit(peak=overhead, final=overhead) as lease:
+        with budget.admit(peak=overhead, final=overhead) as lease, session_cleanup():
             backend.connect()
             result = retire(epoch, backend, read_json(clearance_path), args.restore_proof, epoch_id=args.epoch_id,
                             daily=args.keep_daily, weekly=args.keep_weekly, monthly=args.keep_monthly)
@@ -330,7 +414,7 @@ def run(args):
             raise RecoveryError("ROTATION_FULL_SCAN_REQUIRES_VERIFIED_STAGE")
         copy_reservation = 0 if staged is not None else epoch.database.stat().st_size
         reserve = copy_reservation + 2 * max_upload + overhead + growth
-        with budget.admit(peak=reserve, final=reserve) as lease:
+        with budget.admit(peak=reserve, final=reserve) as lease, session_cleanup():
             backend.connect()
             upload_limit = max_upload
             if args.allow_full_source_scan:
@@ -349,7 +433,7 @@ def run(args):
                 "session_cache": cache}
     if args.v5_action == "maintenance":
         archive_bytes = measure(Path(config.repository_path)).charged_bytes
-        with budget.admit(peak=archive_bytes + overhead, final=archive_bytes + overhead) as lease:
+        with budget.admit(peak=archive_bytes + overhead, final=archive_bytes + overhead) as lease, session_cleanup():
             backend.connect()
             result = backend.full_maintenance()
             cache = _finish_kopia(backend, scope, workspace, lease)
@@ -360,11 +444,12 @@ def run(args):
         # The baseline is streamed from its existing directory. Only the
         # journal gets a second local file and the repository writes new packs.
         with budget.admit(peak=base_bytes + 3 * journal_bytes + overhead,
-                          final=base_bytes + 2 * journal_bytes + overhead) as lease:
+                          final=base_bytes + 2 * journal_bytes + overhead) as lease, session_cleanup():
             backend.connect()
             lease.check()
             receipt = archive_epoch(epoch, backend, upload_limit_bytes=3 * 1024**3,
-                                    resume_only=args.resume_only, failpoint=lambda _: lease.check())
+                                    resume_only=args.resume_only, finish_pending=getattr(args, "finish_pending", False),
+                                    failpoint=lambda _: lease.check())
             cache = _finish_kopia(backend, scope, workspace, lease)
         return {"status": "PASS", "receipt": receipt, "capacity": lease.current, "session_cache": cache}
     receipt_file = safe_path(args.receipt)
@@ -379,7 +464,7 @@ def run(args):
         raise RecoveryError("V5_REPLAY_RESERVATION_OUTSIDE_RANGE")
     peak = size + (size if replay is None else replay) + overhead
     final = size + overhead + (0 if replay is None else replay)
-    with budget.admit(peak=peak, final=final) as lease:
+    with budget.admit(peak=peak, final=final) as lease, session_cleanup():
         backend.connect(readonly=True)
         lease.check()
         last_sample = 0.0
@@ -394,7 +479,8 @@ def run(args):
                                   sequence=args.sequence, commit_id=args.commit_id,
                                   failpoint=lambda _: lease.check(),
                                   max_target_bytes=None if replay is None else receipt["baseline_bytes"] + replay,
-                                  capacity_probe=None if replay is None else check_during_replay)
+                                  capacity_probe=None if replay is None else check_during_replay,
+                                  with_fingerprints=getattr(args, "with_fingerprints", False))
         cache = _finish_kopia(backend, scope, workspace, lease)
     return {**result, "session_cache": cache,
             "capacity": {**lease.current, "observed_peak_bytes": lease.observed_peak_bytes,

@@ -47,6 +47,8 @@ def bind_recovery_epoch(epoch, *, task_id: str):
         raise ValueError("RECOVERY_TASK_SCOPE_INVALID")
     token = _v5_scope.set((epoch, task_id))
     try:
+        if getattr(epoch, "coordinator", None) is not None:
+            epoch.coordinator.startup()
         yield
     finally:
         _v5_scope.reset(token)

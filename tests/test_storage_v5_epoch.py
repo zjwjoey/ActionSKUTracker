@@ -178,8 +178,8 @@ class Repository:
     def verify_snapshot(self, snapshot_id):
         return {"status": "SNAPSHOT_VERIFIED", "file_count": len(self.snapshots[snapshot_id])}
 
-    def list_snapshots(self):
-        return [{"snapshot_id": key} for key in self.snapshots]
+    def list_snapshots(self, *, backup_set_id=None):
+        return [{"snapshot_id": key} for key in self.snapshots if backup_set_id is None or key == backup_set_id]
 
     def delete_verified_v5_journal_snapshot(self, snapshot_id):
         assert snapshot_id.startswith("v5-journal-")
@@ -212,6 +212,155 @@ def test_archive_pins_repository_across_prefixes_and_adopts_legacy_receipts(epoc
     archived = archive_epoch(epoch, first, upload_limit_bytes=1024**2)
     assert archived["tip"]["sequence"] == 2
     assert binding.is_file()
+
+
+def test_v51_worker_rotates_releases_and_restores_multiple_cycles(epoch):
+    from action_tracker.operations.storage_v5_archive import restore_archived
+    from action_tracker.operations.storage_v5_retention import release_local_baseline, plan
+    from action_tracker.operations.storage_v5_rotation import rotate, rotation_due
+    from action_tracker.operations.storage_v51_index import recover_segment, segments, segment_path
+    from action_tracker.operations.storage_v51_lifecycle import release_local_journal
+    from action_tracker.operations.storage_v51_worker import StorageArchiveCoordinator
+    from action_tracker.operations.storage_v5_epoch import connection
+    from action_tracker.operations.storage_foundation import StorageError
+
+    repository = Repository()
+    limit = 1024**2
+    interrupt_release = True
+
+    def execute(action, selected, **options):
+        nonlocal interrupt_release
+        if action == "rotation-plan":
+            return rotation_due(selected, max_age_hours=24, max_log_bytes=limit, max_transactions=1,
+                                replay_seconds_per_transaction=1, max_replay_seconds=100)
+        if action == "archive":
+            return {"receipt": archive_epoch(selected, repository, upload_limit_bytes=limit)}
+        if action == "rotate":
+            return rotate(selected, repository, max_upload_bytes=limit, **options)
+        if action == "restore-archive":
+            from action_tracker.operations.backup_sets import read_json
+            old_journal = options["receipt"].parent.parent / "journal.sqlite3"
+            if selected.root.name.endswith("-journal-before"):
+                assert old_journal.is_file()
+            if selected.root.name.endswith("-after"):
+                assert not old_journal.exists()
+            return restore_archived(selected, repository, read_json(options["receipt"]),
+                                    selected.root / options["target"], sequence=options["sequence"],
+                                    with_fingerprints=True)
+        if action == "release-local-baseline":
+            return {"receipt": release_local_baseline(selected, repository, options["prior_receipt"],
+                                                       options["independent_restore_proof"])}
+        if action == "release-local-journal" and interrupt_release:
+            interrupt_release = False
+            return release_local_journal(selected, repository, options["epoch_id"],
+                                         options["independent_restore_proof"], preview_hash=options["preview_hash"],
+                                         failpoint=fail_at("journal-release-unlinked"))
+        return {"receipt": release_local_journal(selected, repository, options["epoch_id"],
+                                                 options["independent_restore_proof"],
+                                                 preview_hash=options.get("preview_hash"))}
+
+    worker = StorageArchiveCoordinator(epoch, {"trigger_transactions": 1}, {}, execute)
+    epoch.coordinator = worker
+    old_epoch = read(epoch.database)[0]["epoch_id"]
+    append(epoch, "02")
+    assert worker._state()["state"] == "ARCHIVE_FAILED", worker._state()
+    assert not (epoch.root / "journal.sqlite3").exists()
+    assert (epoch.root / "archive" / "local-journal-release-intent.json").is_file()
+    assert worker.tick(force=True)["state"] == "ARCHIVED", worker._state()
+    append(epoch, "03")
+    assert worker._state()["state"] == "ARCHIVED", worker._state()
+    assert not (epoch.root / "journal.sqlite3").exists()
+    assert len(list((epoch.root / "lifecycle-queue").glob("*.done"))) == 2
+    assert plan(epoch, [], epoch_id=old_epoch)["epoch_id"] == old_epoch
+    with connection(epoch.log) as journal:
+        manifest, _, _ = epoch.verified_chain(journal)
+        assert not journal.execute("SELECT 1 FROM sqlite_schema WHERE name='previous_operations'").fetchone()
+    index = manifest["operation_index"]
+    chain = list(segments(epoch.root, index, manifest["head"]["database_id"]))
+    assert [len(item["operations"]) for item in chain] == [1, 1]
+    with pytest.raises(TransactionAlreadyCommitted):
+        append(epoch, "02")
+    index_path = segment_path(epoch.root, index)
+    original_index = index_path.read_bytes()
+    index_path.write_bytes(original_index.replace(b'"status":"PASS"', b'"status":"FAIL"', 1))
+    with pytest.raises(StorageError, match="DOCUMENT_DIGEST_MISMATCH"):
+        append(epoch, "04")
+    index_path.unlink()
+    with pytest.raises(StorageError, match="ASSET_UNAVAILABLE"):
+        append(epoch, "04")
+    assert recover_segment(epoch, repository, index)["status"] == "PASS"
+    with pytest.raises(TransactionAlreadyCommitted):
+        append(epoch, "02")
+
+
+def test_v51_worker_upload_failure_preserves_commit_and_blocks_backlog(epoch):
+    from action_tracker.operations.storage_v5_cli import inspect_epoch
+    from action_tracker.operations.storage_v51_worker import StorageArchiveCoordinator
+
+    def fail_upload(action, selected, **options):
+        if action == "rotation-plan":
+            return {"due": []}
+        raise RecoveryError("INJECTED_UPLOAD_FAILURE")
+
+    coordinator = StorageArchiveCoordinator(epoch, {"trigger_transactions": 1, "max_unarchived_transactions": 1},
+                                            {}, fail_upload)
+    epoch.coordinator = coordinator
+    append(epoch, "02")
+    assert coordinator._state()["state"] == "ARCHIVE_FAILED"
+    assert inspect_epoch(epoch)["unarchived_transactions"] == 1
+    with pytest.raises(RecoveryError, match="V51_ARCHIVE_BACKLOG_BLOCKED"):
+        append(epoch, "03")
+    assert read(epoch.database)[0]["business_commit"] == "02"
+
+
+def test_v51_worker_resumes_interrupted_original_prefix_after_later_commit(epoch):
+    from action_tracker.operations.storage_v5_archive import pending_prefix_sequences
+    from action_tracker.operations.storage_v51_worker import StorageArchiveCoordinator
+
+    repository = Repository()
+    append(epoch, "02")
+    with pytest.raises(RuntimeError, match="archive-journal-copied"):
+        archive_epoch(epoch, repository, upload_limit_bytes=1024**2,
+                      failpoint=fail_at("archive-journal-copied"))
+    append(epoch, "03")
+    assert pending_prefix_sequences(epoch) == [1]
+
+    def execute(action, selected, **options):
+        if action == "rotation-plan":
+            return {"due": []}
+        return {"receipt": archive_epoch(selected, repository, upload_limit_bytes=1024**2, **options)}
+
+    restarted = StorageArchiveCoordinator(epoch, {}, {}, execute)
+    report = restarted.tick(force=True)
+    assert report["state"] == "ARCHIVED", report
+    assert report["last_archived_sequence"] == 2
+    assert not pending_prefix_sequences(epoch)
+    for sequence in (1, 2):
+        assert (epoch.archive / f"receipt-{sequence}.json").is_file()
+
+
+def test_v51_unverified_content_never_advances_archive_watermark(epoch):
+    from action_tracker.operations.storage_v5_cli import inspect_epoch
+    from action_tracker.operations.storage_v51_worker import StorageArchiveCoordinator
+
+    repository = Repository()
+    verify = repository.verify_snapshot
+    repository.verify_snapshot = lambda snapshot: {"status": "MISMATCH", "file_count": 1}
+
+    def execute(action, selected, **options):
+        if action == "rotation-plan":
+            return {"due": []}
+        return {"receipt": archive_epoch(selected, repository, upload_limit_bytes=1024**2, **options)}
+
+    append(epoch, "02")
+    restarted = StorageArchiveCoordinator(epoch, {}, {}, execute)
+    failure = restarted.tick(force=True)
+    assert failure["state"] == "ARCHIVE_FAILED"
+    assert failure["reason"] == "V5_ARCHIVE_CONTENT_NOT_VERIFIED"
+    assert inspect_epoch(epoch)["last_archived_sequence"] is None
+    repository.verify_snapshot = verify
+    assert restarted.tick(force=True, reset_retry=True)["state"] == "ARCHIVED"
+    assert inspect_epoch(epoch)["last_archived_sequence"] == 1
 
 
 @pytest.mark.parametrize("interruption", ("rotation-schema-applied", "rotation-after-switch"))
@@ -702,7 +851,8 @@ def test_rotation_recovers_switch_and_preserves_idempotence(epoch, interrupt):
         assert current == previous_head
     result = rotate(active, repository, expected_epoch_id=previous_head["epoch_id"], max_upload_bytes=1048576)
     assert result["status"] == "PASS"
-    assert len(repository.snapshots) == 4
+    assert len(repository.snapshots) == 5
+    assert len([key for key in repository.snapshots if key.startswith("v51-index-")]) == 1
     active = Epoch(epoch.scratch, epoch.root)
     assert read(active.database)[0]["epoch_id"] != previous_head["epoch_id"]
     assert read(active.database)[1] == rows

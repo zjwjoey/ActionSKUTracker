@@ -426,3 +426,8 @@ def test_explicit_kopia_cache_caps_are_forwarded(tmp_path):
     assert "--metadata-cache-size-limit-mb=32" in args
     with pytest.raises(k.BackendError, match="KOPIA_CACHE_LIMIT_INVALID"):
         k.BackendConfig(content_cache_limit_mib=False)
+    local = k.BackendConfig(repository_path=str(tmp_path / "repository"), content_cache_limit_mib=0)
+    backend = k.KopiaBackend(local, k.BackendCredentials(), tmp_path / "workspace")
+    assert "--content-cache-size-mb=0" in backend._connection_args("connect", readonly=True)
+    with pytest.raises(k.BackendError, match="KOPIA_CACHE_LIMIT_INVALID"):
+        k.BackendConfig(provider="s3", content_cache_limit_mib=0)

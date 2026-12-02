@@ -65,8 +65,19 @@ def snapshot_verified(backend: BackupBackend, directory: Path, backup_set_id: st
     return snapshot_id
 
 
+def pending_prefix_sequences(epoch: Epoch) -> list[int]:
+    pending = []
+    for intent in epoch.archive.glob("prefix-intent-*.json"):
+        sequence = intent.stem.removeprefix("prefix-intent-")
+        if not sequence.isascii() or not sequence.isdecimal() or str(int(sequence)) != sequence:
+            raise RecoveryError("V51_ARCHIVE_PREFIX_INTENT_INVALID")
+        if not (epoch.archive / f"receipt-{sequence}.json").is_file():
+            pending.append(int(sequence))
+    return sorted(pending)
+
+
 def archive_epoch(epoch: Epoch, backend: BackupBackend, *, upload_limit_bytes: int,
-                  resume_only: bool = False, failpoint=no_failpoint) -> dict:
+                  resume_only: bool = False, finish_pending: bool = False, failpoint=no_failpoint) -> dict:
     """Seal one immutable journal prefix and bind it to the epoch's sole baseline.
 
     The baseline directory is already a staged artifact. Only the journal
@@ -85,10 +96,20 @@ def archive_epoch(epoch: Epoch, backend: BackupBackend, *, upload_limit_bytes: i
 
         archive = epoch.archive
         archive.mkdir(exist_ok=True)
-        if resume_only:
+        checkpoints = [manifest["head"], *(after for _, after in entries)]
+        if finish_pending:
+            unfinished = pending_prefix_sequences(epoch)
+            if unfinished:
+                sequence = unfinished[0]
+                if sequence not in range(len(checkpoints)):
+                    raise RecoveryError("V51_ARCHIVE_PREFIX_OUTSIDE_CHAIN")
+                tip = checkpoints[sequence]
+                expected = seal({"contract": "STORAGE_V5_SEGMENT_INTENT_V1", "tip": tip, "repository_id": rid})
+                if read_json(safe_path(archive / f"prefix-intent-{sequence}.json")) != expected:
+                    raise RecoveryError("V51_ARCHIVE_PREFIX_INTENT_INVALID")
+        elif resume_only:
             # A successful writer may move HEAD while an earlier sealed prefix
             # still needs verification. Select it from the verified chain.
-            checkpoints = [manifest["head"], *(after for _, after in entries)]
             for candidate in reversed(checkpoints):
                 sequence = candidate["sequence"]
                 if ((archive / f"prefix-{sequence}.json").is_file()
@@ -114,6 +135,9 @@ def archive_epoch(epoch: Epoch, backend: BackupBackend, *, upload_limit_bytes: i
             segment_dir.mkdir(exist_ok=True)
             with connection(sealed_log, new=not sealed_log.exists()) as destination:
                 live_log.backup(destination)
+                if tip != checkpoints[-1]:
+                    # Rebuild only an owned, unsealed attempt at its original boundary.
+                    destination.execute("DELETE FROM transactions WHERE sequence>?", (tip["sequence"],))
                 failpoint("archive-journal-copied")
                 destination.execute("PRAGMA journal_mode=DELETE")
                 healthy(destination, full=True)
@@ -146,7 +170,7 @@ def archive_epoch(epoch: Epoch, backend: BackupBackend, *, upload_limit_bytes: i
             "status": "KOPIA_CONTENT_VERIFIED", "baseline_id": manifest["baseline_id"],
             "baseline_snapshot_id": base_id, "baseline_sha256": manifest["sha256"],
             "baseline_bytes": manifest["bytes"], "journal_bytes": sealed_log.stat().st_size,
-            "tip_time": entries[-1][0]["created_at"] if entries else manifest["verified_at"],
+            "tip_time": entries[tip["sequence"] - 1][0]["created_at"] if tip["sequence"] else manifest["verified_at"],
             "journal_snapshot_id": journal_id, "journal_sha256": preparation["journal_sha256"],
         })
         receipt_file = archive / f"receipt-{tip['sequence']}.json"
@@ -157,7 +181,7 @@ def archive_epoch(epoch: Epoch, backend: BackupBackend, *, upload_limit_bytes: i
 def restore_archived(epoch: Epoch, backend: BackupBackend, receipt: dict, target: Path, *,
                      sequence: int | None = None, commit_id: str | None = None,
                      failpoint=no_failpoint, max_target_bytes: int | None = None,
-                     capacity_probe=None) -> dict:
+                     capacity_probe=None, with_fingerprints=False) -> dict:
     """Resolve and independently recover archived assets in a new isolated work area.
 
     The receipt must come from a retained source independent of the live
@@ -193,6 +217,12 @@ def restore_archived(epoch: Epoch, backend: BackupBackend, receipt: dict, target
     result = epoch.restore(target, sequence=sequence, commit_id=commit_id, expected_tip=receipt["tip"],
                            consume_archived_base=True, failpoint=failpoint,
                            max_target_bytes=max_target_bytes, capacity_probe=capacity_probe)
+    if with_fingerprints:
+        from .storage_v51_lifecycle import fingerprints
+        with read_database(target) as restored:
+            result["fingerprints"] = fingerprints(restored)
+        result["output_sha256"] = sha256_file(target)
+        result["output_bytes"] = target.stat().st_size
     proof = seal({"contract": RESTORED, "receipt_sha256": receipt["document_sha256"],
                   "repository_id": receipt["repository_id"], "restored": result})
     write_immutable(epoch.root / f"restore-proof-{result['sequence']}.json", proof)
