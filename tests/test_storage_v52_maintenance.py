@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -35,9 +37,21 @@ def test_maintenance_uses_lease_and_records_receipt(prepared):
     manager, _, _ = prepared
     def native_maintenance(*, native_defaults):
         assert native_defaults
-        with pytest.raises(RecoveryError, match="RECOVERY_WRITER_ACTIVE"):
-            with manager.epoch.budget.admit(peak=0, final=0):
-                pytest.fail("another writer took the lease")
+        child = """
+import sys
+from pathlib import Path
+from action_tracker.operations.storage_v5_capacity import Budget
+from action_tracker.operations.storage_v5_epoch import RecoveryError
+
+try:
+    with Budget(Path(sys.argv[1])).admit(peak=0, final=0):
+        raise SystemExit("concurrent archive obtained the capacity lock")
+except RecoveryError as error:
+    if str(error) != "RECOVERY_WRITER_ACTIVE":
+        raise
+"""
+        subprocess.run([sys.executable, "-B", "-c", child, str(manager.epoch.scratch)],
+                       check=True, timeout=45)
         manager.backend.snapshot_capacity_probe()
         return {"status": "PASS"}
     manager.backend.full_maintenance = native_maintenance

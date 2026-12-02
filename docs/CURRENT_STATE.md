@@ -153,3 +153,7 @@ real cloud uploads and password custody are separate gates. Actual commit/CI,
 three-process-run and four-asset findings are retained in the independent
 StorageAuditOutputs/ActionSKUTracker_StorageV31_20261015 delivery; do not infer
 production activation from code presence. See STORAGE_V31_OPERATIONS.md.
+
+## Storage V5.2 隔离候选
+
+V5.2 从 V5.1 的 `8a36326bb769e8db06d254f87ada3473ebbe41c4` 单独分支开发。仓库级保留、清场、维护和完整恢复指纹均通过显式候选开关启用。真实小仓库已完成 3 个周期的试验。约 2GB、30 周期的压力和物理容量验收仍在进行。远端和生产状态不由候选运行自动变更。详见 [V5.2 验收状态](STORAGE_V5_2_ACCEPTANCE.md)。

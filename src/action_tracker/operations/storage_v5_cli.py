@@ -31,6 +31,7 @@ def register(subcommands):
     parser.add_argument("--scope", type=Path, required=True)
     parser.add_argument("--limit-bytes", type=int, default=TEN_GB)
     commands = parser.add_subparsers(dest="v5_action", required=True)
+    commands.add_parser("cutover-check", help="V5.2 read-only evidence inventory")
     capacity = commands.add_parser("capacity")
     capacity.add_argument("--peak-bytes", type=int, default=0)
     capacity.add_argument("--final-bytes", type=int, default=0)
@@ -311,6 +312,9 @@ def _cleanup_kopia_failure(backend, scope, workspace):
 
 def run(args, *, credentials_override=None):
     scope = verify_scope(args.scope)
+    if args.v5_action == "cutover-check":
+        from .storage_v52_readiness import inspect_cutover_evidence
+        return inspect_cutover_evidence(scope)
     budget = Budget(scope, limit=args.limit_bytes)
     if args.v5_action == "capacity":
         report = budget.inspect(peak=args.peak_bytes, final=args.final_bytes)
