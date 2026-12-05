@@ -16,7 +16,7 @@ from action_tracker.operations.storage_v5_capacity import Budget
 from action_tracker.operations.storage_v5_cli import configured_candidate
 from action_tracker.operations.storage_v51_worker import _executor
 from action_tracker.operations.storage_v52_fingerprint import persistent_table_fingerprints
-from action_tracker.operations.storage_v5_changes import HEAD_TABLE
+from action_tracker.operations.storage_v5_changes import HEAD_TABLE, schema_hash
 
 
 @pytest.fixture
@@ -106,6 +106,52 @@ def test_existing_database_binding_rejects_other_scope_or_ambiguous_workspace(tm
     (workspace / "working.sqlite3").touch()
     with pytest.raises(RecoveryError, match="SECOND_DATABASE"):
         Epoch(scratch, workspace, budget=Budget(scratch), existing_database=primary)
+
+
+def test_legacy_rollback_keeps_latest_commit_and_rejects_stale_restore(tmp_path):
+    from action_tracker.operations.backup_sets import seal, write_immutable
+    from action_tracker.operations.storage_foundation import sha256_file
+    from action_tracker.operations.storage_v5_archive import RESTORED
+    from action_tracker.operations.storage_v52_fingerprint import fingerprints_v2
+    from action_tracker.operations.storage_v52_rollback import rehearse_legacy_rollback
+
+    scope = tmp_path / "candidate"
+    create_candidate(scope, protected_roots=[])
+    workspace, independent, legacy = [scope / name for name in ("epoch", "independent", "legacy")]
+    for directory in (workspace, independent, legacy):
+        directory.mkdir()
+    epoch = Epoch(scope, workspace, budget=Budget(scope))
+    with closing(sqlite3.connect(epoch.database)) as db, db:
+        db.executescript("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB);
+            CREATE TABLE commit_batches(commit_id TEXT PRIMARY KEY, committed_at TEXT, status TEXT);
+            INSERT INTO items VALUES(1,x'00');
+            INSERT INTO commit_batches VALUES('base','2026-01-01','COMMITTED');
+        """)
+        legacy_schema = schema_hash(db)
+    epoch.initialize(database_id="legacy-rollback")
+    append(epoch, "02")
+
+    staging = workspace / "restore-02.sqlite3"
+    result = epoch.restore(staging, sequence=1)
+    restored = staging.rename(independent / staging.name)
+    with closing(sqlite3.connect(restored)) as db:
+        result["fingerprints"] = fingerprints_v2(db)
+    result["output_sha256"] = sha256_file(restored)
+    proof = independent / "restore-proof-1.json"
+    write_immutable(proof, seal({"contract": RESTORED, "restored": result}))
+    output = legacy / "rollback-02.sqlite3"
+    receipt = rehearse_legacy_rollback(epoch, restored, proof, output, legacy_schema)
+    assert receipt["latest_head"]["business_commit"] == "02"
+    assert sha256_file(output) == receipt["legacy_output_sha256"]
+    with closing(sqlite3.connect(output)) as db:
+        assert schema_hash(db) == legacy_schema
+        assert db.execute("SELECT value FROM items ORDER BY id").fetchall() == [(b"\x00",), (b"02",)]
+    append(epoch, "03")
+    stale = legacy / "rollback-stale.sqlite3"
+    with pytest.raises(RecoveryError, match="NOT_LATEST_HEAD"):
+        rehearse_legacy_rollback(epoch, restored, proof, stale, legacy_schema)
+    assert not stale.exists()
 
 
 def test_restore_commit_chain_forward_reverse_and_idempotent(epoch):
