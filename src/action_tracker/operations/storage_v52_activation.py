@@ -142,7 +142,14 @@ foreach($leaf in @($env:ACTION_V52_ACL_DIRECTORY,$writerPaths[0],$env:ACTION_V52
         $parent=$parent.Parent
     }
 }
-$ancestors=@($above.Keys | ForEach-Object { ReadAcl $_ 0x500D0040 })
+$ancestors=@($above.Keys | ForEach-Object {
+    $directory=[IO.DirectoryInfo]::new($_)
+    # A volume root has no parent entry to delete. Always check DeleteChild,
+    # WriteDac, WriteOwner and the relevant generic rights on the root itself.
+    $replaceMask=0x500D0040
+    if ($null -eq $directory.Parent) { $replaceMask=0x500C0040 }
+    ReadAcl $directory.FullName $replaceMask
+})
 [pscustomobject]@{sid=$identity.User.Value; elevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);
                   controls=$controls; data_acl=$dataAcl; ancestors=$ancestors; primary=(StorageIdentity $env:ACTION_V52_PRIMARY);
                   archive=(StorageIdentity $env:ACTION_V52_ARCHIVE)} | ConvertTo-Json -Depth 6 -Compress

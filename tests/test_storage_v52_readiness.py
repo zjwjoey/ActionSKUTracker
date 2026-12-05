@@ -1,5 +1,7 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import shutil
 import sqlite3
 
 import pytest
@@ -111,6 +113,35 @@ def test_production_activation_rejects_drift(production_activation, change, erro
         grant.write_bytes(grant.read_bytes().replace(b"approved-test", b"unapproved-test"))
     with pytest.raises(RuntimeError, match=error):
         activation.inspect_production_activation(root)
+
+
+@pytest.mark.skipif(shutil.which("powershell.exe") is None, reason="native Windows ACL probe")
+def test_ancestor_scan_only_ignores_delete_on_the_volume_root(tmp_path, monkeypatch):
+    run = activation.subprocess.run
+    root = Path(tmp_path.anchor)
+
+    def observe_masks(command, **options):
+        script = command[-1]
+        start = script.index("$ancestors=@(")
+        finish = script.index("[pscustomobject]@{sid=", start)
+        probe = """
+function ReadAcl($path, $mask) {
+    [pscustomobject]@{path=$path; mask=$mask}
+}
+$above=@{}
+$above[$env:ACTION_V52_ACL_DIRECTORY]=1
+$above[[IO.Path]::GetPathRoot($env:ACTION_V52_ACL_DIRECTORY)]=1
+"""
+        command[-1] = probe + script[start:finish] + '$ancestors | ConvertTo-Json -Compress'
+        return run(command, **options)
+
+    monkeypatch.setattr(activation.subprocess, "run", observe_masks)
+    paths = activation.ActivationPaths(tmp_path, tmp_path, tmp_path, tmp_path, tmp_path, tmp_path, tmp_path)
+    evidence = activation.observe_windows_host(paths)
+    assert {Path(item["path"]): item["mask"] for item in evidence} == {
+        root: 0x500C0040,
+        tmp_path: 0x500D0040,
+    }
 
 
 def test_cutover_evidence_missing_does_not_change_candidate_files(tmp_path):
