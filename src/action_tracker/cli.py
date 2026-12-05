@@ -348,6 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     archive_worker = sub.add_parser("storage-v52-worker", help="启动已接管生产的持续归档进程")
     archive_worker.add_argument("--data-root", type=Path, required=True)
     archive_worker.add_argument("--poll-seconds", type=int, default=30)
+    archive_worker.add_argument("--validate-only", action="store_true")
     return p
 
 
@@ -380,7 +381,12 @@ def main(argv=None) -> int:
 
                 cfg = load_settings(project_root_override=args.data_root)
                 epoch = open_production_epoch(cfg, database_path(cfg))
-                result = {"status": "PASS", **serve_archive_worker(epoch.coordinator, poll_seconds=args.poll_seconds)}
+                if args.validate_only:
+                    result = {"status": "PASS", "state": "CONFIGURED",
+                              "repository_id": epoch.binding.grant["repository_id"],
+                              "primary": str(epoch.database), "archive_ready": epoch.binding.ready["document_sha256"]}
+                else:
+                    result = {"status": "PASS", **serve_archive_worker(epoch.coordinator, poll_seconds=args.poll_seconds)}
         except (StorageError, RecoveryError, BackendError, CapacityExceeded, OSError, ValueError, TypeError, KeyError,
                 sqlite3.Error, subprocess.SubprocessError) as exc:
             print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False))

@@ -5,7 +5,7 @@ from threading import Event
 import pytest
 
 from action_tracker.operations.storage_lifecycle import create_candidate
-from action_tracker.operations.backup_sets import read_json, validate_seal
+from action_tracker.operations.backup_sets import read_json, validate_seal, write_immutable
 from action_tracker.operations.storage_v51_worker import SERVICE_STATE, configured_coordinator, serve_archive_worker
 from action_tracker.operations.storage_v52_worker import configure_lifecycle
 from action_tracker.operations.storage_v5_capacity import Budget, CapacityExceeded
@@ -93,6 +93,28 @@ def test_archive_service_reports_fatal_failure_and_releases_supervisor_lock(tmp_
     assert health["phase"] == "FAILED" and health["error_type"] == "RecoveryError"
     with epoch_lock(tmp_path / "archive-service.lock"):
         assert health["outcome"] is None
+
+
+def test_archive_service_drains_active_call_and_ignores_previous_instance_stop(tmp_path):
+    health_file = tmp_path / "archive-service.json"
+    stop_file = tmp_path / "archive-service-stop.json"
+    write_immutable(stop_file, {"contract": SERVICE_STATE, "stop_instance": "previous-worker"})
+    calls = []
+
+    def tick(*, force):
+        calls.append(force)
+        instance = read_json(health_file)["instance"]
+        staged = tmp_path / "staged-stop.json"
+        write_immutable(staged, {"contract": SERVICE_STATE, "stop_instance": instance})
+        staged.replace(stop_file)
+        return {"state": "ARCHIVED", "last_archived_sequence": 7}
+
+    clock = SimpleNamespace(is_set=lambda: False, wait=lambda _: False)
+    coordinator = SimpleNamespace(epoch=SimpleNamespace(root=tmp_path), tick=tick)
+    stopped = serve_archive_worker(coordinator, poll_seconds=1, stop=clock)
+    assert calls == [True]
+    assert stopped["phase"] == "STOPPED"
+    assert stopped["outcome"]["last_archived_sequence"] == 7
 
 
 @pytest.mark.parametrize("section, setting", [

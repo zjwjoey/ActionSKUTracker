@@ -35,6 +35,17 @@ def serve_archive_worker(coordinator, *, poll_seconds, stop=None):
     workspace = coordinator.epoch.root
     instance = uuid4().hex
     service_state = workspace / "archive-service.json"
+    stop_request = workspace / "archive-service-stop.json"
+
+    def requested_stop():
+        if stop.is_set():
+            return True
+        if not stop_request.exists():
+            return False
+        request = read_json(safe_path(stop_request))
+        if not isinstance(request, dict):
+            raise RecoveryError("V52_ARCHIVE_SERVICE_STOP_REQUEST_INVALID")
+        return request.get("contract") == SERVICE_STATE and request.get("stop_instance") == instance
 
     def publish(phase, outcome=None, error_type=None):
         report = seal({"contract": SERVICE_STATE, "phase": phase, "instance": instance,
@@ -47,7 +58,7 @@ def serve_archive_worker(coordinator, *, poll_seconds, stop=None):
         try:
             publish("STARTING")
             first = True
-            while not stop.is_set():
+            while not requested_stop():
                 try:
                     last = coordinator.tick(force=first)
                     first = False
