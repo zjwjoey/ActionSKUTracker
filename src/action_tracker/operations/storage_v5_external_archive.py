@@ -43,21 +43,27 @@ class ExternalArchive:
     def admit_snapshot(self, backend, source_bytes: int, upload_limit_bytes: int):
         budget = self.verify(self.local_scope, Path(backend.config.repository_path),
                              backend.config.expected_repository_id)
-        # Allocation rounding, pack envelopes and indexes can exceed the source byte count.
-        reserve = min(source_bytes, upload_limit_bytes) + REPOSITORY_OVERHEAD + IN_FLIGHT
-        previous = backend.snapshot_capacity_probe
-        with budget.admit(peak=reserve, final=reserve) as lease:
-            def check():
-                if previous is not None:
-                    previous()
-                lease.check(additional=IN_FLIGHT)
+        with admit_repository_snapshot(budget, backend, source_bytes, upload_limit_bytes):
+            yield
 
-            check()
-            backend.snapshot_capacity_probe = check
-            try:
-                yield
-            finally:
-                backend.snapshot_capacity_probe = previous
+
+@contextmanager
+def admit_repository_snapshot(budget, backend, source_bytes, upload_limit_bytes):
+    """Charge upload growth to the repository's own volume and budget."""
+    reserve = min(source_bytes, upload_limit_bytes) + REPOSITORY_OVERHEAD + IN_FLIGHT
+    previous = backend.snapshot_capacity_probe
+    with budget.admit(peak=reserve, final=reserve) as lease:
+        def check():
+            if previous is not None:
+                previous()
+            lease.check(additional=IN_FLIGHT)
+
+        check()
+        backend.snapshot_capacity_probe = check
+        try:
+            yield
+        finally:
+            backend.snapshot_capacity_probe = previous
 
 
 def configured_external_archive(epoch, archive, repository: Path):

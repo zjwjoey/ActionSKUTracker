@@ -29,7 +29,11 @@
 并要求授权固定 `database_id`。在 SQLite 写锁内对照旧业务提交、Schema 和现有业务表指纹，
 先发布接管意图，再为原 PRIMARY 建立恢复 HEAD 和 BASE。重启只允许同一授权与原有指纹
 续跑。BASE 的 HEAD 和全部原表指纹复核成功后，才写入接管回执。这个函数只建立恢复
-基准，正式写入和持久归档 Worker 仍需在接管后的运行入口独立验证。
+基准。新的 `storage-v52-bootstrap --data-root <项目路径>` 复用该入口，再用授权绑定的
+Kopia 归档基准并在单独目录恢复序号 0。授权需固定外置仓库的 `archive_limit_bytes`。
+恢复证明必须匹配原 Schema、旧业务表指纹、SQLite 完整性和外键检查。成功后保存
+`production-archive-ready.json`，并按同一恢复回执释放这次生成的临时数据库。
+正式写入和持久归档 Worker 仍需在接管后的运行入口独立验证。
 
 隔离回退转换可用 `rehearse_legacy_rollback()` 生成独立旧版数据库候选。
 它要求原候选的最新 HEAD 和独立恢复证明一致，并使用恢复凭证的 V2 指纹及

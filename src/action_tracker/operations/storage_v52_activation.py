@@ -198,21 +198,24 @@ def _check_host(evidence, grant):
         raise RecoveryError("V52_ACTIVATION_ARCHIVE_DISK_NOT_INDEPENDENT")
 
 
-def probe_archive_identity(paths: ActivationPaths, grant):
+def archive_client(paths: ActivationPaths, grant, workspace, *, timeout_seconds):
     executable = _required_path(grant.get("kopia_executable"), file=True)
     credential = safe_path(paths.state / "credentials" / "archive.dpapi")
     if (sha256_file(executable) != grant.get("kopia_executable_sha256")
             or sha256_file(credential) != grant.get("archive_credential_sha256")):
         raise RecoveryError("V52_ACTIVATION_ARCHIVE_EXECUTABLE_OR_CREDENTIAL_CHANGED")
+    return KopiaBackend(
+        BackendConfig(enabled=True, provider="filesystem", repository_path=str(paths.repository),
+                      expected_repository_id=grant["repository_id"], cli_path=str(executable),
+                      timeout_seconds=timeout_seconds, content_cache_limit_mib=0, metadata_cache_limit_mib=32),
+        BackendCredentials(password=local_password(credential, provider="filesystem")), workspace,
+    )
+
+
+def probe_archive_identity(paths: ActivationPaths, grant):
     expected = grant["repository_id"]
     with TemporaryDirectory(prefix="archive-probe-", dir=paths.state) as workspace:
-        password = local_password(credential, provider="filesystem")
-        backend = KopiaBackend(
-            BackendConfig(enabled=True, provider="filesystem", repository_path=str(paths.repository),
-                          expected_repository_id=expected, cli_path=str(executable),
-                          timeout_seconds=60, content_cache_limit_mib=0, metadata_cache_limit_mib=32),
-            BackendCredentials(password=password), Path(workspace) / "client",
-        )
+        backend = archive_client(paths, grant, Path(workspace) / "client", timeout_seconds=60)
         try:
             observed = backend.connect(readonly=True)
             if observed.get("repository_id") != expected or observed.get("readonly") is not True:

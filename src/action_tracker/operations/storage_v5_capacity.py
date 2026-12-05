@@ -109,11 +109,12 @@ class Budget:
 
     maximum = TEN_GB
 
-    def __init__(self, root: Path, *, limit: int = TEN_GB):
+    def __init__(self, root: Path, *, limit: int = TEN_GB, lock_path: Path | None = None):
         self.root = safe_path(root, file=False)
         if not self.root.is_dir() or type(limit) is not int or not 0 < limit <= self.maximum:
             raise ValueError("V5_CAPACITY_SCOPE_OR_LIMIT_INVALID")
         self.limit = limit
+        self.lock_path = safe_path(lock_path, file=False) if lock_path is not None else self.root / "capacity.lock"
 
     @staticmethod
     def _validate(peak: int, final: int):
@@ -137,7 +138,7 @@ class Budget:
 
         self._validate(peak, final)
         # A crash releases the OS lock. Its surviving files remain charged.
-        with epoch_lock(self.root / "capacity.lock"):
+        with epoch_lock(self.lock_path):
             report = self.inspect(peak=peak, final=final)
             if report["projected_peak_bytes"] > self.limit:
                 raise CapacityExceeded("V5_SCOPE_CAPACITY_EXCEEDED", report)

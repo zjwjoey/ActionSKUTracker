@@ -343,6 +343,8 @@ def build_parser() -> argparse.ArgumentParser:
     register_storage_v5(sub)
     activation = sub.add_parser("storage-v52-activation-check", help="只读核对 V5.2 生产接管授权")
     activation.add_argument("--data-root", type=Path, required=True)
+    bootstrap = sub.add_parser("storage-v52-bootstrap", help="在已批准窗口建立和验证生产恢复基准")
+    bootstrap.add_argument("--data-root", type=Path, required=True)
     return p
 
 
@@ -351,17 +353,23 @@ def main(argv=None) -> int:
     if args.command == "storage-v5":
         from .operations.storage_v5_cli import execute
         return execute(args)
-    if args.command == "storage-v52-activation-check":
+    if args.command in {"storage-v52-activation-check", "storage-v52-bootstrap"}:
         import sqlite3
         import subprocess
 
         from .operations.storage_foundation import StorageError
         from .operations.storage_v5_epoch import RecoveryError
+        from .operations.kopia_backend import BackendError
+        from .operations.storage_v5_capacity import CapacityExceeded
         from .operations.storage_v52_activation import inspect_production_activation
+        from .operations.storage_v52_bootstrap_archive import bootstrap_and_prove_production_archive
 
         try:
-            result = inspect_production_activation(args.data_root)
-        except (StorageError, RecoveryError, OSError, ValueError, TypeError, KeyError,
+            if args.command == "storage-v52-activation-check":
+                result = inspect_production_activation(args.data_root)
+            else:
+                result = bootstrap_and_prove_production_archive(args.data_root)
+        except (StorageError, RecoveryError, BackendError, CapacityExceeded, OSError, ValueError, TypeError, KeyError,
                 sqlite3.Error, subprocess.SubprocessError) as exc:
             print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False))
             return 20

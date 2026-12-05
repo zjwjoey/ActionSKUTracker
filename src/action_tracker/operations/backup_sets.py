@@ -70,6 +70,10 @@ def write_immutable(path: Path, value: dict):
     path = safe_path(Path(path), file=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.parent / (".new-" + uuid.uuid4().hex)
+    # The random staging name can exceed MAX_PATH even when the final path fits.
+    if os.name == "nt" and len(str(temporary).encode("utf-16-le")) // 2 >= 260:
+        raw = str(temporary)
+        temporary = Path("\\\\?\\UNC\\" + raw[2:] if raw.startswith("\\\\") else "\\\\?\\" + raw)
     try:
         with temporary.open("xb") as stream:
             stream.write(canonical(value) + b"\n")

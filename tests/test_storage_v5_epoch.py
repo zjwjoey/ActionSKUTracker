@@ -1,4 +1,5 @@
 from contextlib import closing
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -55,6 +56,17 @@ def fail_at(point):
         if actual == point:
             raise RuntimeError(actual)
     return fail
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path length regression")
+def test_windows_immutable_receipt_staging_can_exceed_max_path(tmp_path):
+    from action_tracker.operations.backup_sets import read_json, write_immutable
+
+    parent_size = len(str(tmp_path).encode("utf-16-le")) // 2
+    path = tmp_path / ("a" * (230 - parent_size - 1)) / "operations.json"
+    write_immutable(path, {"status": "PASS"})
+    assert read_json(path) == {"status": "PASS"}
+    assert list(path.parent.iterdir()) == [path]
 
 
 def test_existing_nonempty_database_stays_at_its_bound_path(tmp_path):
@@ -123,10 +135,12 @@ def adoption_fixture(tmp_path, monkeypatch):
             INSERT INTO commit_batches VALUES('base', '2026-01-01', 'COMMITTED');
         """)
         schema = schema_hash(db)
-    path = SimpleNamespace(primary=primary, state=state)
+    repository = tmp_path / "separate-repository"
+    repository.mkdir()
+    path = SimpleNamespace(primary=primary, state=state, repository=repository)
     info = primary.stat()
     grant = {"database_id": "adoption-fixture", "business_commit": "base", "schema_sha256": schema,
-             "document_sha256": "f" * 64, "repository_id": "a" * 64,
+             "document_sha256": "f" * 64, "repository_id": "a" * 64, "archive_limit_bytes": 10**9,
              "primary_file_identity": f"{info.st_dev}:{info.st_ino}"}
     monkeypatch.setattr(activation, "read_pinned_grant", lambda root: (path, grant))
     monkeypatch.setattr(activation, "_verify_adoption_authority", lambda paths, grant: grant["repository_id"])
@@ -180,6 +194,65 @@ def test_production_adoption_rechecks_head_inside_writer_lock(tmp_path, adoption
     assert not (state / "production-adoption-receipt.json").exists()
     with closing(sqlite3.connect(primary)) as db:
         assert db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (HEAD_TABLE,)).fetchone() is None
+
+
+def test_production_archive_blocks_without_baseline_proof(tmp_path, adoption_fixture, monkeypatch):
+    from action_tracker.operations import storage_v52_bootstrap_archive as bootstrap
+
+    primary, state, grant = adoption_fixture
+    paths = activation.read_pinned_grant(tmp_path)[0]
+    monkeypatch.setattr(bootstrap, "read_pinned_grant", activation.read_pinned_grant)
+    monkeypatch.setattr(bootstrap, "_verify_adoption_authority", activation._verify_adoption_authority)
+    grant["archive_limit_bytes"] = 0
+    with pytest.raises(RecoveryError, match="ARCHIVE_BUDGET_REQUIRED"):
+        bootstrap.bootstrap_and_prove_production_archive(tmp_path)
+    assert not (state / "production-adoption-intent.json").exists()
+    with closing(sqlite3.connect(primary)) as db:
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (HEAD_TABLE,)).fetchone() is None
+    with pytest.raises(RecoveryError, match="production-archive-ready.json"):
+        bootstrap.read_verified_bootstrap(paths, grant)
+
+
+def test_production_archive_independently_restores_before_ready(tmp_path, adoption_fixture, monkeypatch):
+    from contextlib import contextmanager
+
+    from action_tracker.operations import storage_v52_bootstrap_archive as bootstrap
+    from action_tracker.operations.backup_sets import read_json, seal
+
+    primary, state, grant = adoption_fixture
+    paths = activation.read_pinned_grant(tmp_path)[0]
+    monkeypatch.setattr(bootstrap, "read_pinned_grant", activation.read_pinned_grant)
+    monkeypatch.setattr(bootstrap, "_verify_adoption_authority", activation._verify_adoption_authority)
+    monkeypatch.setattr(bootstrap, "_verify_window", activation._verify_window)
+    repository = Repository()
+    repository.config = SimpleNamespace(expected_repository_id=grant["repository_id"])
+    repository.repository_status = lambda: {"repository_id": grant["repository_id"]}
+    opened = []
+
+    @contextmanager
+    def isolated_session(paths, grant, budget, *, readonly, reservation):
+        opened.append(readonly)
+        yield repository, SimpleNamespace(check=lambda: None)
+
+    monkeypatch.setattr(bootstrap, "_client_session", isolated_session)
+    outcome = bootstrap.bootstrap_and_prove_production_archive(tmp_path)
+    ready = outcome["recovery"]
+    assert outcome["status"] == "PASS" and ready["head"] == read(primary)[0]
+    assert opened == [False, True]
+    assert bootstrap.read_verified_bootstrap(paths, grant) == ready
+    assert bootstrap.prove_initial_production_archive(tmp_path) == ready
+    assert opened == [False, True]
+    workspace = next(state.glob("worker-restore-activation-*"))
+    assert (workspace / "restore-release.json").exists()
+    assert not (workspace / "restore-worker.sqlite3").exists()
+    proof = workspace / "restore-proof-0.json"
+    document = read_json(proof)
+    document.pop("document_sha256")
+    document["restored"]["foreign_keys"] = "FAILED"
+    import json
+    proof.write_text(json.dumps(seal(document)), encoding="utf-8")
+    with pytest.raises(RecoveryError, match="INDEPENDENT_RESTORE_MISMATCH"):
+        bootstrap.read_verified_bootstrap(paths, grant)
 
 
 def test_legacy_rollback_keeps_latest_commit_and_rejects_stale_restore(tmp_path):
