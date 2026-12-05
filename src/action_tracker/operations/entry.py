@@ -23,11 +23,11 @@ def run_production(cfg: dict[str, Any], *, business_date: str, resume: bool = Fa
     root = Path(cfg["project_root"]) / "runtime" / "reports" / "daily"
     db = database_path(cfg)
     recovery = active_recovery_epoch(db)
-    from .storage_v5_cli import configured_candidate, require_isolated_outputs
-    configured_recovery = configured_candidate(cfg, db) if recovery is None else None
-    recovery = recovery or configured_recovery
+    from .storage_v5_cli import configured_recovery, require_recovery_outputs
+    configured_epoch = configured_recovery(cfg, db) if recovery is None else None
+    recovery = recovery or configured_epoch
     if recovery is not None:
-        require_isolated_outputs(recovery, cfg)
+        require_recovery_outputs(recovery, cfg)
     report_root = Path(cfg["project_root"]) / "runtime" / "reports" / "daily"
     auto_selected = False
     if run_id and not resume:
@@ -248,7 +248,7 @@ def run_production(cfg: dict[str, Any], *, business_date: str, resume: bool = Fa
     runner = ProductionRunner(root=root, business_date=business_date, run_id=run_id, steps=steps, lock_dir=Path(cfg["paths"]["state"]))
     # Backup artifact needs the generated run id in its manifest; runner's
     # backup step is still safe if the destination is fixed per business date.
-    binding = bind_recovery_epoch(configured_recovery, task_id=run_id) if configured_recovery else nullcontext()
+    binding = bind_recovery_epoch(configured_epoch, task_id=run_id) if configured_epoch else nullcontext()
     with binding:
         result = runner.run(resume=resume, from_step=from_step)
     if transient_task is not None:

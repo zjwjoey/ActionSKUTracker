@@ -345,6 +345,9 @@ def build_parser() -> argparse.ArgumentParser:
     activation.add_argument("--data-root", type=Path, required=True)
     bootstrap = sub.add_parser("storage-v52-bootstrap", help="在已批准窗口建立和验证生产恢复基准")
     bootstrap.add_argument("--data-root", type=Path, required=True)
+    archive_worker = sub.add_parser("storage-v52-worker", help="启动已接管生产的持续归档进程")
+    archive_worker.add_argument("--data-root", type=Path, required=True)
+    archive_worker.add_argument("--poll-seconds", type=int, default=30)
     return p
 
 
@@ -353,7 +356,7 @@ def main(argv=None) -> int:
     if args.command == "storage-v5":
         from .operations.storage_v5_cli import execute
         return execute(args)
-    if args.command in {"storage-v52-activation-check", "storage-v52-bootstrap"}:
+    if args.command in {"storage-v52-activation-check", "storage-v52-bootstrap", "storage-v52-worker"}:
         import sqlite3
         import subprocess
 
@@ -367,8 +370,17 @@ def main(argv=None) -> int:
         try:
             if args.command == "storage-v52-activation-check":
                 result = inspect_production_activation(args.data_root)
-            else:
+            elif args.command == "storage-v52-bootstrap":
                 result = bootstrap_and_prove_production_archive(args.data_root)
+            else:
+                from .config import load_settings
+                from .database.integration import database_path
+                from .operations.storage_v51_worker import serve_archive_worker
+                from .operations.storage_v52_production import open_production_epoch
+
+                cfg = load_settings(project_root_override=args.data_root)
+                epoch = open_production_epoch(cfg, database_path(cfg))
+                result = {"status": "PASS", **serve_archive_worker(epoch.coordinator, poll_seconds=args.poll_seconds)}
         except (StorageError, RecoveryError, BackendError, CapacityExceeded, OSError, ValueError, TypeError, KeyError,
                 sqlite3.Error, subprocess.SubprocessError) as exc:
             print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False))
@@ -425,16 +437,21 @@ def main(argv=None) -> int:
     cfg = load_settings(overlay_paths=profile_paths) if profile_paths else load_settings()
     cli_recovery = None
     if "storage_v5" in cfg:
+        from subprocess import SubprocessError
+
         from .database.integration import database_path
+        from .operations.kopia_backend import BackendError
+        from .operations.storage_v5_capacity import CapacityExceeded
         from .operations.storage_foundation import StorageError
-        from .operations.storage_v5_cli import configured_candidate, require_isolated_outputs
+        from .operations.storage_v5_cli import configured_recovery, require_recovery_outputs
         from .operations.storage_v5_epoch import RecoveryError
 
         try:
-            cli_recovery = configured_candidate(cfg, database_path(cfg))
+            cli_recovery = configured_recovery(cfg, database_path(cfg))
             if cli_recovery:
-                require_isolated_outputs(cli_recovery, cfg)
-        except (StorageError, RecoveryError, OSError, ValueError) as exc:
+                require_recovery_outputs(cli_recovery, cfg)
+        except (StorageError, RecoveryError, BackendError, CapacityExceeded, OSError, ValueError,
+                TypeError, KeyError, SubprocessError) as exc:
             print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 2
     if cli_recovery and (args.command in {

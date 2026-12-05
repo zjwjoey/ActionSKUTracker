@@ -246,6 +246,11 @@ def _verify_primary_file(paths, grant):
 
 def _verify_adoption_authority(paths, grant):
     _verify_window(grant)
+    return verify_production_authority(paths, grant)
+
+
+def verify_production_authority(paths, grant):
+    """Revalidate the deployed identity after the one-time installation window."""
     repository_id = grant.get("repository_id")
     if not isinstance(repository_id, str) or not SHA256.fullmatch(repository_id):
         raise RecoveryError("V52_ACTIVATION_REPOSITORY_ID_INVALID")

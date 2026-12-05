@@ -175,7 +175,7 @@ class StorageArchiveCoordinator:
         proof = workspace / f"restore-proof-{tip['sequence']}.json"
         if not proof.exists():
             mode = {"fingerprint_v2": True} if self.fingerprint_v2 else {"with_fingerprints": True}
-            self.execute("restore-archive", Epoch(root, workspace, budget=self.epoch.budget),
+            self.execute("restore-archive", self.epoch.isolated_restore(workspace),
                          receipt=receipt_file, sequence=tip["sequence"], target="restore-worker.sqlite3",
                          replay_workspace_bytes=self.replay_bytes, **mode)
         release_worker_restore(root, workspace, workspace / "restore-worker.sqlite3", receipt, proof)
@@ -408,7 +408,7 @@ def configured_coordinator(epoch, settings):
     return coordinator
 
 
-def _executor(archive, *, external=None):
+def _executor(archive, *, external=None, production=None):
     def execute(action, epoch, **options):
         from ..cli import build_parser
         from .storage_v5_cli import run
@@ -432,6 +432,8 @@ def _executor(archive, *, external=None):
         except SystemExit as error:
             raise RecoveryError("V51_WORKER_ARGUMENTS_INVALID") from error
         epoch_override = {"epoch_override": epoch} if epoch.existing_database is not None else {}
+        if production is not None:
+            return run(parsed, epoch_override=epoch, production=production)
         if external is not None and action != "rotation-plan":
             epoch_override["external_archive"] = external
         if action == "rotation-plan" or "password_file" not in archive:

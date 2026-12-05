@@ -198,6 +198,8 @@ def test_production_adoption_rechecks_head_inside_writer_lock(tmp_path, adoption
 
 def test_production_archive_blocks_without_baseline_proof(tmp_path, adoption_fixture, monkeypatch):
     from action_tracker.operations import storage_v52_bootstrap_archive as bootstrap
+    from action_tracker.operations import storage_v52_production as production
+    from action_tracker.operations.storage_v5_cli import configured_recovery
 
     primary, state, grant = adoption_fixture
     paths = activation.read_pinned_grant(tmp_path)[0]
@@ -211,6 +213,40 @@ def test_production_archive_blocks_without_baseline_proof(tmp_path, adoption_fix
         assert db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (HEAD_TABLE,)).fetchone() is None
     with pytest.raises(RecoveryError, match="production-archive-ready.json"):
         bootstrap.read_verified_bootstrap(paths, grant)
+    monkeypatch.setattr(production, "read_pinned_grant", activation.read_pinned_grant)
+    cfg = {"project_root": tmp_path, "storage_v5": {"enabled": True, "mode": "production"}}
+    with pytest.raises(RecoveryError, match="production-archive-ready.json"):
+        configured_recovery(cfg, primary)
+
+
+def test_production_worker_rejects_restore_against_primary_and_retirement(tmp_path):
+    from action_tracker.operations.storage_v52_production import ProductionArchiveBinding, ProductionEpoch
+    from action_tracker.operations.storage_v5_cli import require_recovery_outputs
+
+    scope = tmp_path / "db"
+    scope.mkdir()
+    primary = scope / "action_tracker.db"
+    with closing(sqlite3.connect(primary)) as database:
+        database.execute("CREATE TABLE demo(sku TEXT)")
+    root = scope / "v52-recovery"
+    root.mkdir()
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    paths = SimpleNamespace(root=tmp_path, primary=primary, state=root, repository=repository)
+    master = tmp_path / "runtime" / "master.xlsx"
+    binding = ProductionArchiveBinding(paths, {"archive_limit_bytes": 10**9}, {},
+                                       approved_paths={"master": master})
+    epoch = ProductionEpoch(binding)
+    cfg = {"project_root": tmp_path, "paths": {"master": master, "temp": tmp_path / "transient"}}
+    require_recovery_outputs(epoch, cfg, master)
+    with pytest.raises(RecoveryError, match="OUTPUT_OUTSIDE_DEPLOYMENT"):
+        require_recovery_outputs(epoch, {**cfg, "paths": {"master": tmp_path / "replaced.xlsx"}})
+    for action, message in (("restore-archive", "RESTORE_SCOPE_INVALID"),
+                            ("retire", "ACTION_NOT_AUTHORIZED"),
+                            ("maintenance", "ACTION_NOT_AUTHORIZED")):
+        args = SimpleNamespace(v5_action=action, scope=scope, workspace=root, limit_bytes=10**10)
+        with pytest.raises(RecoveryError, match=message):
+            binding.worker_epoch(args, epoch)
 
 
 def test_production_archive_independently_restores_before_ready(tmp_path, adoption_fixture, monkeypatch):

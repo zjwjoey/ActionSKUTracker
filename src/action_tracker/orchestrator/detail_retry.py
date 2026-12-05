@@ -148,14 +148,14 @@ def _apply_sqlite_details(cfg, run_id, report, details, mode):
     from ..database.connection import active_recovery_epoch, bind_recovery_epoch
     from ..database.integration import database_path, regenerate_compatibility_exports
     from ..database.production import apply_detail_corrections
-    from ..operations.storage_v5_cli import configured_candidate, require_isolated_outputs, shared_baseline
+    from ..operations.storage_v5_cli import configured_recovery, require_recovery_outputs, shared_baseline
 
     database = database_path(cfg)
     active = active_recovery_epoch(database)
-    configured = None if active else configured_candidate(cfg, database)
+    configured = None if active else configured_recovery(cfg, database)
     recovery = active or configured
     if recovery:
-        require_isolated_outputs(recovery, cfg)
+        require_recovery_outputs(recovery, cfg)
     binding = bind_recovery_epoch(configured, task_id=f"detail-{mode.lower()}-{run_id}") if configured else nullcontext()
     with binding:
         backup = shared_baseline(recovery) if recovery else None

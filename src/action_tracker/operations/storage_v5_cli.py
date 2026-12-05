@@ -210,6 +210,21 @@ def require_isolated_outputs(epoch: Epoch, cfg: dict, *extra: Path) -> None:
         raise ValueError("STORAGE_V5_RUNTIME_PATH_OUTSIDE_ISOLATED_SCOPE")
 
 
+def require_recovery_outputs(epoch: Epoch, cfg: dict, *extra: Path) -> None:
+    from .storage_v52_production import ProductionEpoch
+
+    if not isinstance(epoch, ProductionEpoch):
+        require_isolated_outputs(epoch, cfg, *extra)
+        return
+    project = epoch.binding.paths.root
+    durable_paths = {key: value for key, value in (cfg.get("paths") or {}).items() if key != "temp"}
+    if (durable_paths != epoch.binding.approved_paths
+            or Path(cfg["project_root"]).resolve() != project or any(
+            path.resolve() != project and not path.resolve().is_relative_to(project / "runtime")
+            for path in extra)):
+        raise RecoveryError("V52_PRODUCTION_RUNTIME_OUTPUT_OUTSIDE_DEPLOYMENT")
+
+
 def shared_baseline(epoch: Epoch) -> dict:
     proof = inspect_epoch(epoch)
     if proof["status"] != "PASS" or sha256_file(safe_path(epoch.base)) != proof["baseline_sha256"]:
@@ -240,6 +255,15 @@ def configured_candidate(cfg: dict, database: Path):
         from .storage_v51_worker import configured_coordinator
         epoch.coordinator = configured_coordinator(epoch, settings)
     return epoch
+
+
+def configured_recovery(cfg: dict, database: Path):
+    settings = cfg.get("storage_v5")
+    if isinstance(settings, dict) and settings.get("enabled") is True and settings.get("mode") == "production":
+        from .storage_v52_production import open_production_epoch
+
+        return open_production_epoch(cfg, database)
+    return configured_candidate(cfg, database)
 
 
 def candidate_database_path(settings):
@@ -323,25 +347,36 @@ def _cleanup_kopia_failure(backend, scope, workspace):
         raise
 
 
-def run(args, *, credentials_override=None, epoch_override=None, external_archive=None):
-    scope = verify_scope(args.scope)
+def run(args, *, credentials_override=None, epoch_override=None, external_archive=None, production=None):
+    if production is None:
+        scope = verify_scope(args.scope)
+        budget = Budget(scope, limit=args.limit_bytes)
+    else:
+        from .storage_v52_production import ProductionArchiveBinding
+
+        if (not isinstance(production, ProductionArchiveBinding) or credentials_override is not None
+                or external_archive is not None):
+            raise RecoveryError("V52_PRODUCTION_WORKER_OVERRIDE_FORBIDDEN")
+        epoch = production.worker_epoch(args, epoch_override)
+        scope, budget = epoch.scratch, epoch.budget
+        external_archive = production
     if args.v5_action == "cutover-check":
         from .storage_v52_readiness import inspect_cutover_evidence
         return inspect_cutover_evidence(scope)
-    budget = Budget(scope, limit=args.limit_bytes)
     if args.v5_action == "capacity":
         report = budget.inspect(peak=args.peak_bytes, final=args.final_bytes)
         allowed = (report["projected_peak_bytes"] <= budget.limit
                    and report["volume_free_bytes"] >= args.peak_bytes)
         return {"status": "PASS" if allowed else "BLOCKED", "budget_admits_task": allowed, **report}
-    if epoch_override is None:
-        epoch = Epoch(scope, args.workspace, budget=budget)
-    else:
-        if (not isinstance(epoch_override, Epoch) or epoch_override.existing_database is None
-                or epoch_override.scratch != scope or epoch_override.root != safe_path(args.workspace, file=False)
-                or epoch_override.budget.limit != budget.limit):
-            raise RecoveryError("V5_EPOCH_OVERRIDE_IDENTITY_MISMATCH")
-        epoch = epoch_override.reopen()
+    if production is None:
+        if epoch_override is None:
+            epoch = Epoch(scope, args.workspace, budget=budget)
+        else:
+            if (not isinstance(epoch_override, Epoch) or epoch_override.existing_database is None
+                    or epoch_override.scratch != scope or epoch_override.root != safe_path(args.workspace, file=False)
+                    or epoch_override.budget.limit != budget.limit):
+                raise RecoveryError("V5_EPOCH_OVERRIDE_IDENTITY_MISMATCH")
+            epoch = epoch_override.reopen()
     migration = None
     if args.v5_action in {"rotation-plan", "rotate"}:
         selection = (args.migration_plan, args.migration_sha256, args.target_schema_sha256)
@@ -425,9 +460,12 @@ def run(args, *, credentials_override=None, epoch_override=None, external_archiv
     }:
         raise RecoveryError("V5_EXTERNAL_ARCHIVE_ACTION_NOT_AUTHORIZED")
     config = backend_config(args, scope, external_archive=external_archive)
-    credentials = credentials_override or BackendCredentials.from_environment("filesystem")
     workspace = scope / f"kopia-session-{uuid.uuid4().hex}"
-    backend = KopiaBackend(config, credentials, workspace)
+    if production is None:
+        credentials = credentials_override or BackendCredentials.from_environment("filesystem")
+        backend = KopiaBackend(config, credentials, workspace)
+    else:
+        backend = production.client(workspace, timeout_seconds=config.timeout_seconds)
     if external_archive is not None:
         backend.snapshot_admission = external_archive.admit_snapshot
     def session_cleanup():

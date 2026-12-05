@@ -172,14 +172,14 @@ def retry_registry(cfg: Mapping[str, Any], *, source_run_id: str, fact_commit_id
     from contextlib import nullcontext
 
     from ..database.connection import active_recovery_epoch, bind_recovery_epoch
-    from .storage_v5_cli import configured_candidate, require_isolated_outputs
+    from .storage_v5_cli import configured_recovery, require_recovery_outputs
 
     database = database_path(cfg)
     active = active_recovery_epoch(database)
-    configured = None if active else configured_candidate(cfg, database)
+    configured = None if active else configured_recovery(cfg, database)
     recovery = active or configured
     if recovery:
-        require_isolated_outputs(recovery, cfg)
+        require_recovery_outputs(recovery, cfg)
     lock = RunLock(Path(cfg['paths']['state']))
     lock.acquire(source_run_id, command='registry-retry')
     try:

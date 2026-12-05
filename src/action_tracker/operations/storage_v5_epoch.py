@@ -225,6 +225,9 @@ class Epoch:
                      transaction_reservation=self.transaction_reservation,
                      existing_database=self.existing_database)
 
+    def isolated_restore(self, workspace):
+        return Epoch(self.scratch, workspace, budget=self.budget)
+
     def admission(self, *, peak: int, final: int):
         return self.budget.admit(peak=peak, final=final) if self.budget else nullcontext()
 

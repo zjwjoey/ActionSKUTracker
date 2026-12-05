@@ -90,13 +90,13 @@ class WorkflowV2Runner:
         from ..services.runtime import RunLock
         from ..database.connection import active_recovery_epoch, bind_recovery_epoch
         from ..database.integration import latest_commit_id
-        from ..operations.storage_v5_cli import configured_candidate, require_isolated_outputs
+        from ..operations.storage_v5_cli import configured_recovery, require_recovery_outputs
         active = active_recovery_epoch(self.temp_db)
-        configured = None if active else configured_candidate(self.cfg, self.temp_db)
+        configured = None if active else configured_recovery(self.cfg, self.temp_db)
         recovery = active or configured
         state_dir = Path((self.cfg.get('paths') or {}).get('state') or Path(self.cfg.get('project_root') or self.root) / 'runtime' / 'state')
         if recovery:
-            require_isolated_outputs(recovery, self.cfg, self.root, self.directory, state_dir)
+            require_recovery_outputs(recovery, self.cfg, self.root, self.directory, state_dir)
         self._production_lock = RunLock(state_dir)
         self._production_lock.acquire(self.context.workflow_run_id, command='data-update-v2')
         try:
