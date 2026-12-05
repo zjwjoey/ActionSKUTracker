@@ -15,6 +15,14 @@
 隔离首发范围只支持归档、恢复及其生命周期所需的本地操作，外部仓库的 Retire
 和 Full Maintenance 仍关闭。目录分离试验不提供独立物理磁盘证明。
 
+`storage-v52-activation-check --data-root <项目路径>` 只检查接管前的身份。
+批准的 `runtime/deployment/storage-v52-activation.json` 需经封签，并由
+`active.json` 的 `storage_v52_activation_sha256` 固定其摘要。授权绑定现有 PRIMARY
+文件身份、业务提交、Schema、发行版本、配置摘要、服务 SID、批准窗口以及两个
+物理磁盘和目标 Kopia Repository ID。Windows 现场检查核对当前服务 SID、三个
+控制位置的权限和实际磁盘身份。成功结果也是只读证据，不能授权写入。
+还需独立验证父目录防替换权限、PRIMARY 写权限、实际仓库连接与恢复。
+
 ## 正式入口和账户
 
 - 列出 daily-run、中文修复、Apply、Detail、Registry 和维护作业的实际入口、运行账户和数据库路径。核对业务写入汇聚到已有 SQLite 连接及提交事务；旧入口阻断或转换应有实际审计证据。

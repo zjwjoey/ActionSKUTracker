@@ -341,6 +341,8 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--expected-bytes", type=int)
     from .operations.storage_v5_cli import register as register_storage_v5
     register_storage_v5(sub)
+    activation = sub.add_parser("storage-v52-activation-check", help="只读核对 V5.2 生产接管授权")
+    activation.add_argument("--data-root", type=Path, required=True)
     return p
 
 
@@ -349,6 +351,22 @@ def main(argv=None) -> int:
     if args.command == "storage-v5":
         from .operations.storage_v5_cli import execute
         return execute(args)
+    if args.command == "storage-v52-activation-check":
+        import sqlite3
+        import subprocess
+
+        from .operations.storage_foundation import StorageError
+        from .operations.storage_v5_epoch import RecoveryError
+        from .operations.storage_v52_activation import inspect_production_activation
+
+        try:
+            result = inspect_production_activation(args.data_root)
+        except (StorageError, RecoveryError, OSError, ValueError, TypeError, KeyError,
+                sqlite3.Error, subprocess.SubprocessError) as exc:
+            print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False))
+            return 20
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     if getattr(args, "data_root", ""):
         # Must be set before load_settings() so database_path() resolves the
         # explicit production data root rather than an empty worktree DB.
