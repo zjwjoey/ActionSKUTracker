@@ -53,11 +53,14 @@ def production_activation(tmp_path, monkeypatch):
         "sid": service, "elevated": False,
         "controls": [{"owner": owner, "protected": True, "writers": [owner, "S-1-5-18"]}
                      for _ in range(3)],
+        "ancestors": [{"owner": owner, "writers": [owner]}],
+        "data_acl": [{"owner": owner, "writers": [owner, service], "denials": []} for _ in range(4)],
         "primary": {"filesystem": "NTFS", "disk_id": "physical-1", "disk_number": 1},
         "archive": {"filesystem": "NTFS", "disk_id": "physical-2", "disk_number": 2},
     }
     monkeypatch.setattr(activation, "observe_windows_host", lambda paths: host)
     monkeypatch.setattr(activation, "_check_release", lambda active, grant: None)
+    monkeypatch.setattr(activation, "probe_archive_identity", lambda paths, grant: grant["repository_id"])
     return root, primary, config, deployment, host
 
 
@@ -74,6 +77,9 @@ def test_production_activation_is_a_read_only_binding_check(production_activatio
     ("identity", "WRITER_IDENTITY_MISMATCH"),
     ("admin_token", "WRITER_IDENTITY_MISMATCH"),
     ("control_writer", "CONTROL_ACL_UNSAFE"),
+    ("ancestor_writer", "ANCESTOR_REPLACEMENT_UNSAFE"),
+    ("legacy_writer", "PRIMARY_OR_ARCHIVE_WRITER_ACL_UNSAFE"),
+    ("writer_denied", "PRIMARY_OR_ARCHIVE_WRITER_ACL_UNSAFE"),
     ("same_disk", "ARCHIVE_DISK_NOT_INDEPENDENT"),
     ("head", "PRIMARY_HEAD_CHANGED"),
     ("configuration", "RUNTIME_CONFIGURATION_CHANGED"),
@@ -87,6 +93,12 @@ def test_production_activation_rejects_drift(production_activation, change, erro
         host["elevated"] = True
     elif change == "control_writer":
         host["controls"][0]["writers"].append(host["sid"])
+    elif change == "ancestor_writer":
+        host["ancestors"][0]["writers"].append(host["sid"])
+    elif change == "legacy_writer":
+        host["data_acl"][0]["writers"].append("S-1-5-21-100-101-102-234")
+    elif change == "writer_denied":
+        host["data_acl"][0]["denials"].append(host["sid"])
     elif change == "same_disk":
         host["archive"]["disk_number"] = host["primary"]["disk_number"]
     elif change == "head":

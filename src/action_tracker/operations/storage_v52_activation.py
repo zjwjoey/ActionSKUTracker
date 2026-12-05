@@ -6,9 +6,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 
 from .backup_sets import read_json, safe_path, validate_seal
+from .kopia_backend import BackendConfig, BackendCredentials, KopiaBackend
 from .kopia_connectivity import subprocess_environment
+from .kopia_private_credentials import local_password
 from .storage_foundation import read_database, sha256_file
 from .storage_v5_changes import schema_hash
 from .storage_v5_epoch import RecoveryError, business_head
@@ -105,24 +108,43 @@ function StorageIdentity([string]$path) {
     $disk=Get-Disk -Number $partition.DiskNumber
     [pscustomobject]@{filesystem=$volume.FileSystem; disk_number=$disk.Number; disk_id=$disk.UniqueId}
 }
-function ReadAcl([string]$path) {
+function ReadAcl([string]$path, [long]$mask, [bool]$includeInheritedTargets=$false) {
     $acl=Get-Acl -LiteralPath $path
-    $fullMask=0xD0156
-    $writers=@($acl.GetAccessRules($true,$true,$sid) | Where-Object {
-        $_.AccessControlType -eq 'Allow' -and
-        -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
-        ([long]$_.FileSystemRights -band $fullMask)
-    } | ForEach-Object {$_.IdentityReference.Value})
-    [pscustomobject]@{owner=$acl.GetOwner($sid).Value; protected=$acl.AreAccessRulesProtected; writers=$writers}
+    $rules=@($acl.GetAccessRules($true,$true,$sid) | Where-Object {
+        ($includeInheritedTargets -or
+         -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) -and
+        ([long]$_.FileSystemRights -band $mask)
+    })
+    $writers=@($rules | Where-Object AccessControlType -eq 'Allow' | ForEach-Object {$_.IdentityReference.Value})
+    $denials=@($rules | Where-Object AccessControlType -eq 'Deny' | ForEach-Object {$_.IdentityReference.Value})
+    [pscustomobject]@{owner=$acl.GetOwner($sid).Value; protected=$acl.AreAccessRulesProtected;
+                      writers=$writers; denials=$denials}
 }
-$controls=@(@($env:ACTION_V52_ACL_DIRECTORY,$env:ACTION_V52_ACTIVE,$env:ACTION_V52_GRANT) | ForEach-Object { ReadAcl $_ })
+$controls=@(@($env:ACTION_V52_ACL_DIRECTORY,$env:ACTION_V52_ACTIVE,$env:ACTION_V52_GRANT) |
+             ForEach-Object { ReadAcl $_ 0x500D0156 })
+$writerPaths=@((Split-Path -LiteralPath $env:ACTION_V52_PRIMARY),$env:ACTION_V52_PRIMARY,
+               $env:ACTION_V52_STATE,$env:ACTION_V52_ARCHIVE)
+foreach($suffix in @('-wal','-shm','-journal')) {
+    $sidecar=$env:ACTION_V52_PRIMARY+$suffix
+    if(Test-Path -LiteralPath $sidecar -PathType Leaf) { $writerPaths+=@($sidecar) }
+}
+$dataAcl=@($writerPaths | ForEach-Object { ReadAcl $_ 0x500D0156 $true })
+$above=@{}
+foreach($leaf in @($env:ACTION_V52_ACL_DIRECTORY,$writerPaths[0],$env:ACTION_V52_ARCHIVE)) {
+    $parent=[IO.Directory]::GetParent($leaf)
+    while($null -ne $parent) {
+        $above[$parent.FullName]=1
+        $parent=$parent.Parent
+    }
+}
+$ancestors=@($above.Keys | ForEach-Object { ReadAcl $_ 0x500D0040 })
 [pscustomobject]@{sid=$identity.User.Value; elevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);
-                  controls=$controls; primary=(StorageIdentity $env:ACTION_V52_PRIMARY);
+                  controls=$controls; data_acl=$dataAcl; ancestors=$ancestors; primary=(StorageIdentity $env:ACTION_V52_PRIMARY);
                   archive=(StorageIdentity $env:ACTION_V52_ARCHIVE)} | ConvertTo-Json -Depth 6 -Compress
 """
     env = subprocess_environment()
     env.update(ACTION_V52_ACL_DIRECTORY=str(paths.deployment), ACTION_V52_ACTIVE=str(paths.active),
-               ACTION_V52_GRANT=str(paths.grant), ACTION_V52_PRIMARY=str(paths.primary),
+               ACTION_V52_GRANT=str(paths.grant), ACTION_V52_PRIMARY=str(paths.primary), ACTION_V52_STATE=str(paths.state),
                ACTION_V52_ARCHIVE=str(paths.repository))
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
@@ -149,6 +171,19 @@ def _check_host(evidence, grant):
                 or not isinstance(acl.get("writers"), list)
                 or not set(acl["writers"]).issubset(TRUSTED_ADMINS)):
             raise RecoveryError("V52_ACTIVATION_CONTROL_ACL_UNSAFE")
+    ancestors, data_acl = evidence.get("ancestors"), evidence.get("data_acl")
+    if not isinstance(ancestors, list) or not ancestors or not isinstance(data_acl, list) or len(data_acl) < 4:
+        raise RecoveryError("V52_ACTIVATION_WRITER_ACL_UNAVAILABLE")
+    for acl in ancestors:
+        if (acl.get("owner") not in TRUSTED_ADMINS or not isinstance(acl.get("writers"), list)
+                or not set(acl["writers"]).issubset(TRUSTED_ADMINS)):
+            raise RecoveryError("V52_ACTIVATION_ANCESTOR_REPLACEMENT_UNSAFE")
+    allowed = {*TRUSTED_ADMINS, service}
+    for acl in data_acl:
+        if (acl.get("owner") not in allowed or not isinstance(acl.get("writers"), list)
+                or not set(acl["writers"]).issubset(allowed) or service not in acl["writers"]
+                or acl.get("denials") != []):
+            raise RecoveryError("V52_ACTIVATION_PRIMARY_OR_ARCHIVE_WRITER_ACL_UNSAFE")
     primary, archive = evidence["primary"], evidence["archive"]
     if (primary["disk_number"] == archive["disk_number"] or primary["disk_id"] == archive["disk_id"]
             or any(not isinstance(disk["disk_id"], str) or not disk["disk_id"].strip()
@@ -156,6 +191,30 @@ def _check_host(evidence, grant):
             or primary["disk_id"] != grant.get("primary_disk_id")
             or archive["disk_id"] != grant.get("archive_disk_id")):
         raise RecoveryError("V52_ACTIVATION_ARCHIVE_DISK_NOT_INDEPENDENT")
+
+
+def probe_archive_identity(paths: ActivationPaths, grant):
+    executable = _required_path(grant.get("kopia_executable"), file=True)
+    credential = safe_path(paths.state / "credentials" / "archive.dpapi")
+    if (sha256_file(executable) != grant.get("kopia_executable_sha256")
+            or sha256_file(credential) != grant.get("archive_credential_sha256")):
+        raise RecoveryError("V52_ACTIVATION_ARCHIVE_EXECUTABLE_OR_CREDENTIAL_CHANGED")
+    expected = grant["repository_id"]
+    with TemporaryDirectory(prefix="archive-probe-", dir=paths.state) as workspace:
+        password = local_password(credential, provider="filesystem")
+        backend = KopiaBackend(
+            BackendConfig(enabled=True, provider="filesystem", repository_path=str(paths.repository),
+                          expected_repository_id=expected, cli_path=str(executable),
+                          timeout_seconds=60, content_cache_limit_mib=0, metadata_cache_limit_mib=32),
+            BackendCredentials(password=password), Path(workspace) / "client",
+        )
+        try:
+            observed = backend.connect(readonly=True)
+            if observed.get("repository_id") != expected or observed.get("readonly") is not True:
+                raise RecoveryError("V52_ACTIVATION_ARCHIVE_IDENTITY_MISMATCH")
+        finally:
+            backend.disconnect()
+    return expected
 
 
 def inspect_production_activation(root: Path):
@@ -181,6 +240,10 @@ def inspect_production_activation(root: Path):
     identity = paths.primary.stat()
     if grant.get("primary_file_identity") != f"{identity.st_dev}:{identity.st_ino}":
         raise RecoveryError("V52_ACTIVATION_PRIMARY_FILE_IDENTITY_MISMATCH")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = paths.primary.with_name(paths.primary.name + suffix)
+        if sidecar.exists() or sidecar.is_symlink():
+            safe_path(sidecar)
     with read_database(paths.primary) as database:
         database.execute("BEGIN")
         commit = business_head(database)
@@ -194,8 +257,9 @@ def inspect_production_activation(root: Path):
             or active.get("storage_v52_activation_sha256") != grant["document_sha256"]):
         raise RecoveryError("V52_ACTIVATION_RUNTIME_CONFIGURATION_CHANGED")
     _check_release(active, grant)
+    observed_repository = probe_archive_identity(paths, grant)
     return {"status": "PASS", "result": "ACTIVATION_BINDINGS_VERIFIED", "business_commit": commit,
             "schema_sha256": schema, "primary": str(paths.primary), "scope": str(paths.state),
-            "repository": str(paths.repository), "repository_id": repository_id,
+            "repository": str(paths.repository), "repository_id": observed_repository,
             "release_sha": grant["target_release_sha"], "grant_sha256": grant["document_sha256"],
             "production_cutover_authorized": False}

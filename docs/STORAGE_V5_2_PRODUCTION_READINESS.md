@@ -19,9 +19,11 @@
 批准的 `runtime/deployment/storage-v52-activation.json` 需经封签，并由
 `active.json` 的 `storage_v52_activation_sha256` 固定其摘要。授权绑定现有 PRIMARY
 文件身份、业务提交、Schema、发行版本、配置摘要、服务 SID、批准窗口以及两个
-物理磁盘和目标 Kopia Repository ID。Windows 现场检查核对当前服务 SID、三个
-控制位置的权限和实际磁盘身份。成功结果也是只读证据，不能授权写入。
-还需独立验证父目录防替换权限、PRIMARY 写权限、实际仓库连接与恢复。
+物理磁盘和目标 Kopia Repository ID。Windows 现场检查核对当前服务 SID、
+控制位置和父目录的防替换权限、主库及边车、恢复和归档目录的写入 ACL。
+随后用摘要固定的 Kopia 可执行文件和同账户 DPAPI 凭据以只读模式连接仓库，
+验证原生 Repository ID。成功结果也是只读证据，不能授权写入。
+仍需用正式和旧运行账户分别实测写入准入和拒绝，并完成独立仓库的恢复验证。
 
 ## 正式入口和账户
 
