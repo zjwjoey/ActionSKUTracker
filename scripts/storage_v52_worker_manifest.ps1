@@ -5,6 +5,16 @@ function Resolve-V52WorkerPath([string]$Path) {
     (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path
 }
 
+function Get-V52WorkerFileHash([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        try { ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant() }
+        finally { $stream.Dispose() }
+    }
+    finally { $sha.Dispose() }
+}
+
 function Get-V52WorkerDeployment([string]$DataRoot, [string]$SourceRoot, [switch]$RequireReady) {
     $deploymentDir = Join-Path $DataRoot 'runtime/deployment'
     $active = Get-Content -LiteralPath (Join-Path $deploymentDir 'active.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -20,7 +30,7 @@ function Get-V52WorkerDeployment([string]$DataRoot, [string]$SourceRoot, [switch
     }
     $python = Resolve-V52WorkerPath $grant.worker_python
     if ($grant.worker_python_sha256 -notmatch '^[a-f0-9]{64}$' -or
-        (Get-FileHash -LiteralPath $python -Algorithm SHA256).Hash.ToLowerInvariant() -cne $grant.worker_python_sha256) {
+        (Get-V52WorkerFileHash $python) -cne $grant.worker_python_sha256) {
         throw 'V52_WORKER_PYTHON_IDENTITY_MISMATCH'
     }
     $env:GIT_OPTIONAL_LOCKS = '0'
