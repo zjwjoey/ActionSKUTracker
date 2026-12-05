@@ -12,6 +12,11 @@ from action_tracker.operations.storage_v5_epoch import (
     CommittedWithoutReceipt, Epoch, RecoveryError, TransactionAlreadyCommitted, epoch_lock, head,
 )
 from action_tracker.operations.storage_v5_archive import archive_epoch, restore_archived
+from action_tracker.operations.storage_v5_capacity import Budget
+from action_tracker.operations.storage_v5_cli import configured_candidate
+from action_tracker.operations.storage_v51_worker import _executor
+from action_tracker.operations.storage_v52_fingerprint import persistent_table_fingerprints
+from action_tracker.operations.storage_v5_changes import HEAD_TABLE
 
 
 @pytest.fixture
@@ -49,6 +54,58 @@ def fail_at(point):
         if actual == point:
             raise RuntimeError(actual)
     return fail
+
+
+def test_existing_nonempty_database_stays_at_its_bound_path(tmp_path):
+    scratch = tmp_path / "candidate"
+    create_candidate(scratch, protected_roots=[])
+    workspace = scratch / "recovery"
+    workspace.mkdir()
+    primary = scratch / "legacy.sqlite3"
+    with closing(sqlite3.connect(primary)) as db, db:
+        db.executescript("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB);
+            CREATE TABLE commit_batches(commit_id TEXT PRIMARY KEY, committed_at TEXT, status TEXT);
+            INSERT INTO items VALUES(1, x'01');
+            INSERT INTO commit_batches VALUES('base', '2026-01-01', 'COMMITTED');
+        """)
+        legacy_tables = persistent_table_fingerprints(db)
+    settings = {"enabled": True, "mode": "isolated-candidate", "scope": str(scratch),
+                "workspace": str(workspace), "existing_database": str(primary)}
+    epoch = configured_candidate({"storage_v5": settings}, primary)
+    epoch.initialize(database_id="isolated-existing")
+    assert read(epoch.base) == read(primary)
+    with closing(sqlite3.connect(primary)) as db:
+        adopted = persistent_table_fingerprints(db)
+    assert adopted.pop(HEAD_TABLE)["row_count"] == 1
+    assert adopted == legacy_tables
+    append(epoch.reopen(), "02")
+    assert read(primary)[0]["business_commit"] == "02"
+    assert not (workspace / "working.sqlite3").exists()
+    executor = _executor({"repository": "", "repository_id": "", "kopia_executable": ""})
+    result = executor("rotation-plan", epoch)
+    assert result["head"]["sequence"] == 1
+    target = workspace / "restore-bound.sqlite3"
+    assert epoch.reopen().restore(target, sequence=1)["status"] == "PASS"
+    assert read(target) == read(primary)
+    with pytest.raises(RecoveryError, match="PRODUCTION_ACTIVATION_NOT_AVAILABLE"):
+        configured_candidate({"storage_v5": {**settings, "mode": "production"}}, primary)
+
+
+def test_existing_database_binding_rejects_other_scope_or_ambiguous_workspace(tmp_path):
+    scratch = tmp_path / "candidate"
+    create_candidate(scratch, protected_roots=[])
+    workspace = scratch / "recovery"
+    workspace.mkdir()
+    outside = tmp_path / "outside.sqlite3"
+    outside.touch()
+    with pytest.raises(RecoveryError, match="OUTSIDE_OWNED_BUDGET"):
+        Epoch(scratch, workspace, budget=Budget(scratch), existing_database=outside)
+    primary = scratch / "legacy.sqlite3"
+    primary.touch()
+    (workspace / "working.sqlite3").touch()
+    with pytest.raises(RecoveryError, match="SECOND_DATABASE"):
+        Epoch(scratch, workspace, budget=Budget(scratch), existing_database=primary)
 
 
 def test_restore_commit_chain_forward_reverse_and_idempotent(epoch):

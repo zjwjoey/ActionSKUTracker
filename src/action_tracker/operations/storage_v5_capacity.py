@@ -107,9 +107,11 @@ def _measure(root: Path) -> Usage:
 class Budget:
     """A cooperative application budget, not a volume quota."""
 
+    maximum = TEN_GB
+
     def __init__(self, root: Path, *, limit: int = TEN_GB):
         self.root = safe_path(root, file=False)
-        if not self.root.is_dir() or type(limit) is not int or not 0 < limit <= TEN_GB:
+        if not self.root.is_dir() or type(limit) is not int or not 0 < limit <= self.maximum:
             raise ValueError("V5_CAPACITY_SCOPE_OR_LIMIT_INVALID")
         self.limit = limit
 

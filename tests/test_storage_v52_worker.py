@@ -1,9 +1,57 @@
 from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 
+from action_tracker.operations.storage_lifecycle import create_candidate
+from action_tracker.operations.storage_v51_worker import configured_coordinator
 from action_tracker.operations.storage_v52_worker import configure_lifecycle
-from action_tracker.operations.storage_v5_epoch import RecoveryError
+from action_tracker.operations.storage_v5_capacity import Budget, CapacityExceeded
+from action_tracker.operations.storage_v5_cli import backend_config
+from action_tracker.operations.storage_v5_epoch import Epoch, RecoveryError
+from action_tracker.operations.storage_v5_external_archive import configured_external_archive
+
+
+def test_external_repository_requires_owned_pair_and_separate_capacity(tmp_path):
+    local = tmp_path / "local"
+    remote = tmp_path / "remote"
+    create_candidate(local, protected_roots=[])
+    marker = create_candidate(remote, protected_roots=[])
+    workspace = local / "tasks"
+    repository = remote / "repository"
+    workspace.mkdir()
+    repository.mkdir()
+    epoch = Epoch(local, workspace, budget=Budget(local))
+    executable = tmp_path / "kopia.exe"
+    executable.touch()
+    archive = {"enabled": True, "repository": str(repository), "repository_id": "a" * 64,
+               "external_scope": str(remote), "external_limit_bytes": 12_000_000_000,
+               "external_owner_token": marker["owner_token"], "kopia_executable": str(executable)}
+    pair = configured_external_archive(epoch, archive, repository)
+    args = SimpleNamespace(repository=repository, repository_id=archive["repository_id"],
+                           kopia_executable=executable, timeout_seconds=5)
+    with pytest.raises(RecoveryError, match="OUTSIDE_CAPACITY_SCOPE"):
+        backend_config(args, local)
+    config = backend_config(args, local, external_archive=pair)
+    assert config.repository_path == str(repository)
+    with pytest.raises(RecoveryError, match="BINDING_MISMATCH"):
+        pair.verify(local, repository, "b" * 64)
+    with pytest.raises(RecoveryError, match="BINDING_MISMATCH"):
+        configured_external_archive(epoch, {**archive, "external_owner_token": "wrong"}, repository)
+    with pytest.raises(RecoveryError, match="WRITES_ONLY_PROFILE"):
+        configured_coordinator(epoch, {"archive": archive, "maintenance": {"enabled": True}})
+    assert configured_coordinator(epoch, {"archive": archive}) is not None
+
+    original_checks = []
+    original = lambda: original_checks.append("called")
+    backend = SimpleNamespace(config=config, snapshot_capacity_probe=original)
+    with pytest.raises(CapacityExceeded):
+        with replace(pair, limit_bytes=1024).admit_snapshot(backend, 16, 1024**2):
+            pytest.fail("Accepted an upload without archive headroom")
+    with pair.admit_snapshot(backend, 16, 1024**2):
+        backend.snapshot_capacity_probe()
+    assert backend.snapshot_capacity_probe is original
+    assert len(original_checks) == 2
 
 
 def test_worker_keeps_lifecycle_disabled_by_default(tmp_path):

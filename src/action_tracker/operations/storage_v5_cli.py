@@ -183,9 +183,11 @@ def inspect_epoch(epoch: Epoch):
                 "archive_attempt": archive_attempt}
 
 
-def backend_config(args, scope: Path):
+def backend_config(args, scope: Path, *, external_archive=None):
     repository = safe_path(args.repository, file=False)
-    if not repository.is_relative_to(scope) or repository == scope:
+    if external_archive is not None:
+        external_archive.verify(scope, repository, args.repository_id)
+    elif not repository.is_relative_to(scope) or repository == scope:
         raise RecoveryError("V5_REPOSITORY_OUTSIDE_CAPACITY_SCOPE")
     cli = safe_path(args.kopia_executable)
     if not 1 <= args.timeout_seconds <= 86400:
@@ -229,13 +231,23 @@ def configured_candidate(cfg: dict, database: Path):
     scope = verify_scope(Path(settings["scope"]))
     budget = Budget(scope, limit=settings.get("limit_bytes", TEN_GB))
     epoch = Epoch(scope, Path(settings["workspace"]), budget=budget,
-                  transaction_reservation=settings.get("transaction_reservation_bytes", 64 * 1024**2))
+                  transaction_reservation=settings.get("transaction_reservation_bytes", 64 * 1024**2),
+                  existing_database=candidate_database_path(settings))
     if database.resolve() != epoch.database:
         raise RecoveryError("V5_CONFIGURED_DATABASE_IDENTITY_MISMATCH")
     if "archive" in settings:
         from .storage_v51_worker import configured_coordinator
         epoch.coordinator = configured_coordinator(epoch, settings)
     return epoch
+
+
+def candidate_database_path(settings):
+    value = settings.get("existing_database")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise RecoveryError("V5_CANDIDATE_EXISTING_DATABASE_INVALID")
+    return Path(value)
 
 
 def _rotation_plan(epoch, args):
@@ -310,7 +322,7 @@ def _cleanup_kopia_failure(backend, scope, workspace):
         raise
 
 
-def run(args, *, credentials_override=None):
+def run(args, *, credentials_override=None, epoch_override=None, external_archive=None):
     scope = verify_scope(args.scope)
     if args.v5_action == "cutover-check":
         from .storage_v52_readiness import inspect_cutover_evidence
@@ -321,7 +333,14 @@ def run(args, *, credentials_override=None):
         allowed = (report["projected_peak_bytes"] <= budget.limit
                    and report["volume_free_bytes"] >= args.peak_bytes)
         return {"status": "PASS" if allowed else "BLOCKED", "budget_admits_task": allowed, **report}
-    epoch = Epoch(scope, args.workspace, budget=budget)
+    if epoch_override is None:
+        epoch = Epoch(scope, args.workspace, budget=budget)
+    else:
+        if (not isinstance(epoch_override, Epoch) or epoch_override.existing_database is None
+                or epoch_override.scratch != scope or epoch_override.root != safe_path(args.workspace, file=False)
+                or epoch_override.budget.limit != budget.limit):
+            raise RecoveryError("V5_EPOCH_OVERRIDE_IDENTITY_MISMATCH")
+        epoch = epoch_override.reopen()
     migration = None
     if args.v5_action in {"rotation-plan", "rotate"}:
         selection = (args.migration_plan, args.migration_sha256, args.target_schema_sha256)
@@ -350,7 +369,9 @@ def run(args, *, credentials_override=None):
             profile_limit = settings.get("limit_bytes", TEN_GB)
             if type(profile_limit) is not int or not 0 < profile_limit <= TEN_GB:
                 raise RecoveryError("V51_ARCHIVE_PROFILE_LIMIT_INVALID")
-            epoch.budget = Budget(scope, limit=min(budget.limit, profile_limit))
+            epoch = Epoch(scope, epoch.root, budget=Budget(scope, limit=min(budget.limit, profile_limit)),
+                          existing_database=candidate_database_path(settings),
+                          transaction_reservation=settings.get("transaction_reservation_bytes", 64 * 1024**2))
             coordinator = configured_coordinator(epoch, settings)
             if coordinator is None:
                 raise RecoveryError("V51_ARCHIVE_PROFILE_NOT_ENABLED")
@@ -393,10 +414,17 @@ def run(args, *, credentials_override=None):
     if getattr(args, "repository_wide", False):
         if args.epoch_id or not all((args.repository, args.repository_id, args.kopia_executable)):
             raise RecoveryError("V52_RETENTION_REPOSITORY_ARGUMENTS_INVALID")
-    config = backend_config(args, scope)
+    if external_archive is not None and args.v5_action not in {
+        "archive", "rotate", "restore-archive", "restore-operation-index",
+        "release-local-baseline", "journal-release-preview", "release-local-journal",
+    }:
+        raise RecoveryError("V5_EXTERNAL_ARCHIVE_ACTION_NOT_AUTHORIZED")
+    config = backend_config(args, scope, external_archive=external_archive)
     credentials = credentials_override or BackendCredentials.from_environment("filesystem")
     workspace = scope / f"kopia-session-{uuid.uuid4().hex}"
     backend = KopiaBackend(config, credentials, workspace)
+    if external_archive is not None:
+        backend.snapshot_admission = external_archive.admit_snapshot
     def session_cleanup():
         return _cleanup_kopia_failure(backend, scope, workspace)
 

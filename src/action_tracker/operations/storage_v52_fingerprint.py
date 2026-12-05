@@ -49,12 +49,8 @@ def _key(db, table):
     raise RecoveryError(f"V52_FINGERPRINT_STABLE_IDENTITY_MISSING:{name}")
 
 
-def fingerprints_v2(db):
-    """Run against a pinned SQLite read transaction or a locked writer."""
-    actual = head(db)
-    schema = schema_hash(db)
-    if schema != actual["schema_hash"]:
-        raise RecoveryError("V52_FINGERPRINT_SCHEMA_DOES_NOT_MATCH_HEAD")
+def persistent_table_fingerprints(db):
+    """Fingerprint persistent tables in an adopted or legacy SQLite read transaction."""
     tables = {}
     for table in table_inventory(db):
         name = table["table_name"]
@@ -75,6 +71,15 @@ def fingerprints_v2(db):
             count += 1
         tables[name].update(identity={"kind": identity, "columns": keys}, row_count=count,
                             content_sha256=digest.hexdigest())
+    return tables
+
+
+def fingerprints_v2(db):
+    """Run against a pinned SQLite read transaction or a locked writer."""
+    actual = head(db)
+    schema = schema_hash(db)
+    if schema != actual["schema_hash"]:
+        raise RecoveryError("V52_FINGERPRINT_SCHEMA_DOES_NOT_MATCH_HEAD")
     return {"fingerprint_contract_version": CONTRACT, "database_id": actual["database_id"],
             "schema_hash": schema, "commit_id": actual["business_commit"], "epoch_id": actual["epoch_id"],
-            "sequence": actual["sequence"], "tables": tables}
+            "sequence": actual["sequence"], "tables": persistent_table_fingerprints(db)}

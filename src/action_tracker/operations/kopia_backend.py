@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -195,6 +196,7 @@ class KopiaBackend:
         self._repository_id = config.expected_repository_id
         self._deadline: float | None = None
         self.snapshot_capacity_probe = None
+        self.snapshot_admission = None
 
     def set_deadline(self, monotonic_deadline: float | None):
         if monotonic_deadline is not None and (type(monotonic_deadline) not in {int, float}
@@ -538,11 +540,14 @@ class KopiaBackend:
         start = time.monotonic()
         # Kopia cap uses whole MiB and is not a provider-billed network meter.
         limit_mb = upload_limit_bytes // (1024**2)
-        raw = self._run(["snapshot", "create", str(source), "--json", "--fail-fast", "--force-hash=100",
-                         "--no-send-snapshot-report", "--parallel=" + str(self.config.max_parallel),
-                         "--upload-limit-mb=" + str(limit_mb), "--tags", "backup-set:" + backup_set_id,
-                         "--tags", "source-sha256:" + inventory["source_sha256"],
-                         "--pin", "action-backup-retention"], json_result=True)
+        admission = (self.snapshot_admission(self, inventory["logical_bytes"], limit_mb * 1024**2)
+                     if self.snapshot_admission is not None else nullcontext())
+        with admission:
+            raw = self._run(["snapshot", "create", str(source), "--json", "--fail-fast", "--force-hash=100",
+                             "--no-send-snapshot-report", "--parallel=" + str(self.config.max_parallel),
+                             "--upload-limit-mb=" + str(limit_mb), "--tags", "backup-set:" + backup_set_id,
+                             "--tags", "source-sha256:" + inventory["source_sha256"],
+                             "--pin", "action-backup-retention"], json_result=True)
         snapshot = self._snapshot(raw)
         if snapshot["incomplete_reason"] == "limit reached":
             raise BackendError("KOPIA_UPLOAD_LIMIT_EXCEEDED")

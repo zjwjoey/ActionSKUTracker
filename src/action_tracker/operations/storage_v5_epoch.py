@@ -168,7 +168,8 @@ def no_failpoint(_name: str) -> None:
 
 
 class Epoch:
-    def __init__(self, scratch: Path, root: Path, *, budget=None, transaction_reservation: int = 64 * 1024**2):
+    def __init__(self, scratch: Path, root: Path, *, budget=None, transaction_reservation: int = 64 * 1024**2,
+                 existing_database: Path | None = None):
         self.scratch = require_candidate(scratch)
         if not hasattr(sqlite3.Connection, "setconfig") or sqlite3.sqlite_version_info < (3, 37, 0):
             raise RecoveryError("V5_RECOVERY_REQUIRES_PYTHON312_AND_SQLITE337")
@@ -182,7 +183,16 @@ class Epoch:
         self.budget = budget
         self.coordinator = None
         self.transaction_reservation = transaction_reservation
-        self.database = self.root / "working.sqlite3"
+        self.existing_database = None
+        if existing_database is not None:
+            path = safe_path(existing_database)
+            if (not path.is_relative_to(self.scratch) or path.is_relative_to(self.root)
+                    or budget is None or not path.is_relative_to(budget.root)):
+                raise RecoveryError("RECOVERY_EXISTING_DATABASE_OUTSIDE_OWNED_BUDGET")
+            if (self.root / "working.sqlite3").exists():
+                raise RecoveryError("RECOVERY_WORKSPACE_HAS_SECOND_DATABASE")
+            self.existing_database = path
+        self.database = self.existing_database or self.root / "working.sqlite3"
         self.lock = self.root / "epoch.lock"
         self.generation = self.root
         if self.database.exists():
@@ -204,6 +214,11 @@ class Epoch:
         previous_base = self.generation / "baseline.sqlite3"
         self.base = previous_base if previous_base.exists() else self.generation / "baseline" / "baseline.sqlite3"
         self.archive = self.generation / "archive"
+
+    def reopen(self):
+        return Epoch(self.scratch, self.root, budget=self.budget,
+                     transaction_reservation=self.transaction_reservation,
+                     existing_database=self.existing_database)
 
     def admission(self, *, peak: int, final: int):
         return self.budget.admit(peak=peak, final=final) if self.budget else nullcontext()

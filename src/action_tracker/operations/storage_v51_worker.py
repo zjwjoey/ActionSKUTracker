@@ -77,7 +77,7 @@ class StorageArchiveCoordinator:
         self.replay_bytes = _positive(archive, "replay_workspace_bytes", 96 * 1024**2)
 
     def _refresh_epoch(self):
-        active = Epoch(self.epoch.scratch, self.epoch.root, budget=self.epoch.budget)
+        active = self.epoch.reopen()
         self.epoch.generation, self.epoch.log, self.epoch.base, self.epoch.archive = (
             active.generation, active.log, active.base, active.archive)
 
@@ -331,8 +331,14 @@ def configured_coordinator(epoch, settings):
         if not isinstance(archive.get(parameter), str) or not archive[parameter].strip():
             raise RecoveryError(f"V51_ARCHIVE_PROFILE_MISSING:{parameter}")
     repository = safe_path(Path(archive["repository"]), file=False)
-    if not repository.is_relative_to(epoch.scratch) or repository == epoch.scratch:
+    from .storage_v5_external_archive import configured_external_archive
+    external = configured_external_archive(epoch, archive, repository)
+    if external is None and (not repository.is_relative_to(epoch.scratch) or repository == epoch.scratch):
         raise RecoveryError("V51_ARCHIVE_REPOSITORY_OUTSIDE_SCOPE")
+    lifecycle_profiles = (settings.get("maintenance"), settings.get("retention"))
+    if external is not None and any(isinstance(profile, dict) and profile.get("enabled") is True
+                                    for profile in lifecycle_profiles):
+        raise RecoveryError("V5_EXTERNAL_ARCHIVE_REQUIRES_WRITES_ONLY_PROFILE")
     if (not repository.is_dir() or repository.is_relative_to(epoch.root) or epoch.root.is_relative_to(repository)
             or not re.fullmatch(r"[0-9a-f]{64}", archive["repository_id"])):
         raise RecoveryError("V51_ARCHIVE_REPOSITORY_IDENTITY_INVALID")
@@ -352,13 +358,13 @@ def configured_coordinator(epoch, settings):
         raise RecoveryError("V51_ROTATION_PROFILE_INVALID")
     from .storage_v52_worker import configure_lifecycle
 
-    execute = _executor(archive)
+    execute = _executor(archive, external=external)
     coordinator = StorageArchiveCoordinator(epoch, archive, rotation, execute)
     coordinator.repository_lifecycle = configure_lifecycle(epoch, settings, execute)
     return coordinator
 
 
-def _executor(archive):
+def _executor(archive, *, external=None):
     def execute(action, epoch, **options):
         from ..cli import build_parser
         from .storage_v5_cli import run
@@ -381,10 +387,13 @@ def _executor(archive):
             parsed = build_parser().parse_args(arguments)
         except SystemExit as error:
             raise RecoveryError("V51_WORKER_ARGUMENTS_INVALID") from error
+        epoch_override = {"epoch_override": epoch} if epoch.existing_database is not None else {}
+        if external is not None and action != "rotation-plan":
+            epoch_override["external_archive"] = external
         if action == "rotation-plan" or "password_file" not in archive:
-            return run(parsed)
+            return run(parsed, **epoch_override)
         from .kopia_private_credentials import local_password
 
         password = local_password(Path(archive["password_file"]), provider="filesystem")
-        return run(parsed, credentials_override=BackendCredentials(password=password))
+        return run(parsed, credentials_override=BackendCredentials(password=password), **epoch_override)
     return execute
