@@ -8,16 +8,21 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from .backup_sets import read_json, safe_path, validate_seal
+from .backup_sets import digest, read_json, safe_path, seal, validate_seal, write_immutable
 from .kopia_backend import BackendConfig, BackendCredentials, KopiaBackend
 from .kopia_connectivity import subprocess_environment
 from .kopia_private_credentials import local_password
 from .storage_foundation import read_database, sha256_file
-from .storage_v5_changes import schema_hash
-from .storage_v5_epoch import RecoveryError, business_head
+from .storage_v5_capacity import Budget
+from .storage_v5_changes import HEAD_TABLE, schema_hash
+from .storage_v5_epoch import (
+    HEAD_DDL, Epoch, RecoveryError, business_head, epoch_lock, head, no_failpoint,
+)
+from .storage_v52_fingerprint import persistent_table_fingerprints
 
 
 CONTRACT = "ACTION_V52_PRODUCTION_ACTIVATION_V1"
+ADOPTION = "ACTION_V52_PRODUCTION_ADOPTION_V1"
 TRUSTED_ADMINS = {"S-1-5-18", "S-1-5-32-544"}
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 SID = re.compile(r"S-1-(?:[0-9]+-)+[0-9]+\Z")
@@ -217,9 +222,7 @@ def probe_archive_identity(paths: ActivationPaths, grant):
     return expected
 
 
-def inspect_production_activation(root: Path):
-    """Verify the pre-adoption identity. This never creates a writer or a repository."""
-    paths, grant = read_pinned_grant(root)
+def _verify_window(grant):
     if not isinstance(grant.get("approval_reference"), str) or not grant["approval_reference"].strip():
         raise RecoveryError("V52_ACTIVATION_APPROVAL_REFERENCE_REQUIRED")
     try:
@@ -230,6 +233,16 @@ def inspect_production_activation(root: Path):
             raise ValueError
     except (ValueError, TypeError, KeyError):
         raise RecoveryError("V52_ACTIVATION_OUTSIDE_APPROVED_WINDOW") from None
+
+
+def _verify_primary_file(paths, grant):
+    identity = safe_path(paths.primary).stat()
+    if grant.get("primary_file_identity") != f"{identity.st_dev}:{identity.st_ino}":
+        raise RecoveryError("V52_ACTIVATION_PRIMARY_FILE_IDENTITY_MISMATCH")
+
+
+def _verify_adoption_authority(paths, grant):
+    _verify_window(grant)
     repository_id = grant.get("repository_id")
     if not isinstance(repository_id, str) or not SHA256.fullmatch(repository_id):
         raise RecoveryError("V52_ACTIVATION_REPOSITORY_ID_INVALID")
@@ -237,19 +250,11 @@ def inspect_production_activation(root: Path):
             or not isinstance(grant.get("schema_sha256"), str) or not SHA256.fullmatch(grant["schema_sha256"])):
         raise RecoveryError("V52_ACTIVATION_EXPECTED_HEAD_INVALID")
     _check_host(observe_windows_host(paths), grant)
-    identity = paths.primary.stat()
-    if grant.get("primary_file_identity") != f"{identity.st_dev}:{identity.st_ino}":
-        raise RecoveryError("V52_ACTIVATION_PRIMARY_FILE_IDENTITY_MISMATCH")
+    _verify_primary_file(paths, grant)
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = paths.primary.with_name(paths.primary.name + suffix)
         if sidecar.exists() or sidecar.is_symlink():
             safe_path(sidecar)
-    with read_database(paths.primary) as database:
-        database.execute("BEGIN")
-        commit = business_head(database)
-        schema = schema_hash(database)
-    if commit != grant.get("business_commit") or schema != grant.get("schema_sha256"):
-        raise RecoveryError("V52_ACTIVATION_PRIMARY_HEAD_CHANGED")
     active = read_json(paths.active)
     configuration = safe_path(paths.root / "config" / "settings.yaml")
     if not isinstance(active, dict) or sha256_file(configuration) != grant.get("configuration_sha256") or (
@@ -257,9 +262,98 @@ def inspect_production_activation(root: Path):
             or active.get("storage_v52_activation_sha256") != grant["document_sha256"]):
         raise RecoveryError("V52_ACTIVATION_RUNTIME_CONFIGURATION_CHANGED")
     _check_release(active, grant)
-    observed_repository = probe_archive_identity(paths, grant)
-    return {"status": "PASS", "result": "ACTIVATION_BINDINGS_VERIFIED", "business_commit": commit,
-            "schema_sha256": schema, "primary": str(paths.primary), "scope": str(paths.state),
+    return probe_archive_identity(paths, grant)
+
+
+def _verify_adoption_source(database, grant, *, started=False):
+    ddl = database.execute(
+        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?", (HEAD_TABLE,)
+    ).fetchone()
+    if ddl is not None:
+        if not started or ddl[0] != HEAD_DDL:
+            raise RecoveryError("V52_ACTIVATION_UNEXPECTED_EXISTING_EPOCH")
+        observed = head(database)
+        if (observed["database_id"] != grant["database_id"] or observed["sequence"] != 0
+                or observed["tx_id"] != "baseline"):
+            raise RecoveryError("V52_ACTIVATION_EXISTING_EPOCH_NOT_INITIAL")
+    commit = business_head(database)
+    schema = schema_hash(database, exclude_recovery_head=ddl is not None)
+    if commit != grant["business_commit"] or schema != grant["schema_sha256"]:
+        raise RecoveryError("V52_ACTIVATION_PRIMARY_HEAD_CHANGED")
+
+
+def inspect_production_activation(root: Path):
+    """Verify the pre-adoption identity. This never creates a writer or a repository."""
+    paths, grant = read_pinned_grant(root)
+    observed_repository = _verify_adoption_authority(paths, grant)
+    with read_database(paths.primary) as database:
+        database.execute("BEGIN")
+        _verify_adoption_source(database, grant)
+    return {"status": "PASS", "result": "ACTIVATION_BINDINGS_VERIFIED",
+            "business_commit": grant["business_commit"], "schema_sha256": grant["schema_sha256"],
+            "primary": str(paths.primary), "scope": str(paths.state),
             "repository": str(paths.repository), "repository_id": observed_repository,
             "release_sha": grant["target_release_sha"], "grant_sha256": grant["document_sha256"],
             "production_cutover_authorized": False}
+
+
+class _ProductionBootstrapEpoch(Epoch):
+    def __init__(self, paths):
+        scope = paths.primary.parent
+        self._configure_layout(scope, paths.state, budget=Budget(scope),
+                               transaction_reservation=64 * 1024**2, existing_database=paths.primary)
+
+    def transaction(self, **_):
+        raise RecoveryError("V52_ADOPTION_CANNOT_OPEN_BUSINESS_WRITER")
+
+
+def _adoption_fingerprints(database):
+    tables = persistent_table_fingerprints(database)
+    tables.pop(HEAD_TABLE, None)
+    return {"legacy_table_count": sum(table["included"] for table in tables.values()),
+            "legacy_tables_sha256": digest(tables)}
+
+
+def bootstrap_production_epoch(root: Path, *, failpoint=no_failpoint):
+    """Build the original PRIMARY's recovery baseline during the approved window."""
+    paths, grant = read_pinned_grant(root)
+    database_id = grant.get("database_id")
+    if not isinstance(database_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", database_id):
+        raise RecoveryError("V52_ACTIVATION_DATABASE_ID_REQUIRED")
+    _verify_adoption_authority(paths, grant)
+    intent_file = paths.state / "production-adoption-intent.json"
+    receipt_file = paths.state / "production-adoption-receipt.json"
+    initial = {"contract": ADOPTION, "phase": "intent", "grant_sha256": grant["document_sha256"],
+               "primary_file_identity": grant["primary_file_identity"], "database_id": database_id,
+               "business_commit": grant["business_commit"], "repository_id": grant["repository_id"]}
+    with epoch_lock(paths.state / "production-adoption.lock"):
+        started = intent_file.exists()
+        prior = validate_seal(read_json(safe_path(intent_file)), ADOPTION) if started else None
+        if prior and any(prior.get(key) != value for key, value in initial.items()):
+            raise RecoveryError("V52_ACTIVATION_INTENT_MISMATCH")
+        _verify_primary_file(paths, grant)
+        epoch = _ProductionBootstrapEpoch(paths)
+        intent = None
+
+        def verify_initial(database):
+            nonlocal intent
+            _verify_adoption_source(database, grant, started=started)
+            intent = seal({**initial, **_adoption_fingerprints(database)})
+            if prior and intent != prior:
+                raise RecoveryError("V52_ACTIVATION_LEGACY_DATA_CHANGED")
+            _verify_window(grant)
+            write_immutable(intent_file, intent)
+
+        baseline = epoch.initialize(
+            database_id=database_id, failpoint=failpoint, verify_initial=verify_initial,
+        )
+        with read_database(epoch.base, immutable=True) as database:
+            copied = _adoption_fingerprints(database)
+            if (head(database) != baseline["head"]
+                    or any(intent[key] != value for key, value in copied.items())):
+                raise RecoveryError("V52_ACTIVATION_BASELINE_DATA_CHANGED")
+        receipt = seal({"contract": ADOPTION, "phase": "baseline-ready",
+                        "intent_sha256": intent["document_sha256"], "head": baseline["head"],
+                        "baseline_sha256": baseline["sha256"], "baseline_id": baseline["baseline_id"], **copied})
+        write_immutable(receipt_file, receipt)
+        return receipt

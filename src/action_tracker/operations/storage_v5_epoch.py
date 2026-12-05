@@ -170,7 +170,12 @@ def no_failpoint(_name: str) -> None:
 class Epoch:
     def __init__(self, scratch: Path, root: Path, *, budget=None, transaction_reservation: int = 64 * 1024**2,
                  existing_database: Path | None = None):
-        self.scratch = require_candidate(scratch)
+        self._configure_layout(require_candidate(scratch), root, budget=budget,
+                               transaction_reservation=transaction_reservation,
+                               existing_database=existing_database)
+
+    def _configure_layout(self, scratch, root, *, budget, transaction_reservation, existing_database):
+        self.scratch = scratch
         if not hasattr(sqlite3.Connection, "setconfig") or sqlite3.sqlite_version_info < (3, 37, 0):
             raise RecoveryError("V5_RECOVERY_REQUIRES_PYTHON312_AND_SQLITE337")
         self.root = safe_path(root, file=False)
@@ -223,7 +228,7 @@ class Epoch:
     def admission(self, *, peak: int, final: int):
         return self.budget.admit(peak=peak, final=final) if self.budget else nullcontext()
 
-    def initialize(self, *, database_id: str, failpoint=no_failpoint) -> dict:
+    def initialize(self, *, database_id: str, failpoint=no_failpoint, verify_initial=None) -> dict:
         if not database_id:
             raise RecoveryError("DATABASE_ID_REQUIRED")
         built_path = self.root / "baseline-built.json"
@@ -233,12 +238,14 @@ class Epoch:
         with self.admission(peak=base_reservation, final=base_reservation) as lease, epoch_lock(self.lock):
             intent_path = self.root / "baseline-intent.json"
             with connection(self.database) as db:
+                db.execute("BEGIN IMMEDIATE")
                 exists = db.execute("SELECT 1 FROM main.sqlite_schema WHERE name=? AND type='table'",
                                     (HEAD_TABLE,)).fetchone()
+                if verify_initial is not None:
+                    verify_initial(db)
                 if not exists:
                     if any(path.exists() for path in (self.base, self.log, intent_path)):
                         raise RecoveryError("BASELINE_WORKSPACE_ALREADY_OCCUPIED")
-                    db.execute("BEGIN IMMEDIATE")
                     db.execute(HEAD_DDL)
                     epoch_id = uuid.uuid4().hex
                     schema = schema_hash(db)
@@ -249,6 +256,8 @@ class Epoch:
                                (database_id, epoch_id, schema, 0, "baseline", anchor, commit))
                     db.commit()
                     failpoint("baseline-head-published")
+                else:
+                    db.commit()
                 initial = head(db)
                 if initial["database_id"] != database_id:
                     raise RecoveryError("BASELINE_DATABASE_ID_MISMATCH")

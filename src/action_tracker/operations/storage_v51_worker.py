@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import re
+from threading import Event
 from uuid import uuid4
 
 from .backup_sets import read_json, safe_path, seal, validate_seal, write_immutable
@@ -15,6 +16,54 @@ from .storage_v5_epoch import Epoch, RecoveryError, connection, epoch_lock
 
 log = logging.getLogger(__name__)
 STATE = "STORAGE_V51_ARCHIVE_WORKER_V1"
+SERVICE_STATE = "STORAGE_V52_ARCHIVE_SERVICE_V1"
+
+
+def _replace_state(path, result):
+    target = safe_path(path, file=False)
+    temporary = target.with_name(f".worker-{uuid4().hex}.json")
+    write_immutable(temporary, result)
+    os.replace(temporary, target)
+    return result
+
+
+def serve_archive_worker(coordinator, *, poll_seconds, stop=None):
+    """Resume the durable queue on startup and hold one supervisor lock per workspace."""
+    if type(poll_seconds) is not int or not 1 <= poll_seconds <= 3600:
+        raise RecoveryError("V52_ARCHIVE_SERVICE_POLL_INTERVAL_INVALID")
+    stop = stop if stop is not None else Event()
+    workspace = coordinator.epoch.root
+    instance = uuid4().hex
+    service_state = workspace / "archive-service.json"
+
+    def publish(phase, outcome=None, error_type=None):
+        report = seal({"contract": SERVICE_STATE, "phase": phase, "instance": instance,
+                       "pid": os.getpid(), "reported_at": datetime.now(timezone.utc).isoformat(),
+                       "poll_seconds": poll_seconds, "outcome": outcome, "error_type": error_type})
+        return _replace_state(service_state, report)
+
+    with epoch_lock(workspace / "archive-service.lock"):
+        last = None
+        try:
+            publish("STARTING")
+            first = True
+            while not stop.is_set():
+                try:
+                    last = coordinator.tick(force=first)
+                    first = False
+                except RecoveryError as error:
+                    if str(error) != "RECOVERY_WRITER_ACTIVE":
+                        raise
+                    last = {"state": "WORKSPACE_BUSY"}
+                publish("POLLING", last)
+                if stop.wait(poll_seconds):
+                    break
+        except KeyboardInterrupt:
+            pass
+        except Exception as error:
+            publish("FAILED", last, type(error).__name__)
+            raise
+        return publish("STOPPED", last)
 
 
 def _positive(settings, key, default):
@@ -87,12 +136,7 @@ class StorageArchiveCoordinator:
         return validate_seal(read_json(safe_path(self.state_file)), STATE)
 
     def _publish(self, **report):
-        result = seal({"contract": STATE, **report})
-        target = safe_path(self.state_file, file=False)
-        temporary = target.with_name(f".worker-{uuid4().hex}.json")
-        write_immutable(temporary, result)
-        os.replace(temporary, target)
-        return result
+        return _replace_state(self.state_file, seal({"contract": STATE, **report}))
 
     def check_locked(self, journal, manifest, entries, *, extra_bytes=None):
         water, count, size, oldest = _lag(self.epoch, journal, manifest, entries)

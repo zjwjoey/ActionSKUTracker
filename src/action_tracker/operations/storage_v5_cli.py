@@ -74,6 +74,7 @@ def register(subcommands):
             command.add_argument("--force", action="store_true")
             command.add_argument("--reset-retry", action="store_true")
             command.add_argument("--validate-only", action="store_true")
+            command.add_argument("--poll-seconds", type=int)
         if action == "restore-operation-index":
             command.add_argument("--index-sha256", required=True)
         if action in {"retention-preview", "retire"}:
@@ -352,8 +353,10 @@ def run(args, *, credentials_override=None, epoch_override=None, external_archiv
     match args.v5_action:
         case "worker-run":
             import yaml
-            from .storage_v51_worker import configured_coordinator
+            from .storage_v51_worker import configured_coordinator, serve_archive_worker
 
+            if args.poll_seconds is not None and (args.validate_only or args.force or args.reset_retry):
+                raise RecoveryError("V52_ARCHIVE_SERVICE_REQUIRES_PERSISTENT_RETRY_POLICY")
             profile = safe_path(args.profile)
             if not profile.is_relative_to(scope):
                 raise RecoveryError("V51_ARCHIVE_PROFILE_OUTSIDE_SCOPE")
@@ -377,6 +380,8 @@ def run(args, *, credentials_override=None, epoch_override=None, external_archiv
                 raise RecoveryError("V51_ARCHIVE_PROFILE_NOT_ENABLED")
             if args.validate_only:
                 return {"status": "PASS", "mode": "isolated-candidate", "worker": "CONFIGURED"}
+            if args.poll_seconds is not None:
+                return {"status": "PASS", **serve_archive_worker(coordinator, poll_seconds=args.poll_seconds)}
             report = coordinator.tick(force=args.force, reset_retry=args.reset_retry)
             return {"status": "PASS" if report["state"] in {"ARCHIVED", "PENDING_ARCHIVE"} else "BLOCKED", **report}
         case "initialize":

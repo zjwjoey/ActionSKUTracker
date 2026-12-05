@@ -107,12 +107,15 @@ def table_layout(db: sqlite3.Connection, *, sequence: bool = False) -> dict[str,
     return layouts
 
 
-def schema_hash(db: sqlite3.Connection) -> str:
+def schema_hash(db: sqlite3.Connection, *, exclude_recovery_head: bool = False) -> str:
     objects = db.execute(
         "SELECT type,name,tbl_name,sql FROM main.sqlite_schema "
         "WHERE sql IS NOT NULL ORDER BY type,name"
     )
-    return sha([list(row) for row in objects])
+    return sha([
+        list(row) for row in objects
+        if not (exclude_recovery_head and row[0] == "table" and row[1] == HEAD_TABLE)
+    ])
 
 
 def sql_image(alias: str, columns: tuple[str, ...]) -> str:

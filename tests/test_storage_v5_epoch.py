@@ -17,6 +17,7 @@ from action_tracker.operations.storage_v5_cli import configured_candidate
 from action_tracker.operations.storage_v51_worker import _executor
 from action_tracker.operations.storage_v52_fingerprint import persistent_table_fingerprints
 from action_tracker.operations.storage_v5_changes import HEAD_TABLE, schema_hash
+from action_tracker.operations import storage_v52_activation as activation
 
 
 @pytest.fixture
@@ -106,6 +107,79 @@ def test_existing_database_binding_rejects_other_scope_or_ambiguous_workspace(tm
     (workspace / "working.sqlite3").touch()
     with pytest.raises(RecoveryError, match="SECOND_DATABASE"):
         Epoch(scratch, workspace, budget=Budget(scratch), existing_database=primary)
+
+
+@pytest.fixture
+def adoption_fixture(tmp_path, monkeypatch):
+    primary = tmp_path / "runtime" / "db" / "action_tracker.db"
+    primary.parent.mkdir(parents=True)
+    state = primary.parent / "v52-recovery"
+    state.mkdir()
+    with closing(sqlite3.connect(primary)) as db, db:
+        db.executescript("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB);
+            CREATE TABLE commit_batches(commit_id TEXT PRIMARY KEY, committed_at TEXT, status TEXT);
+            INSERT INTO items VALUES(1, x'01');
+            INSERT INTO commit_batches VALUES('base', '2026-01-01', 'COMMITTED');
+        """)
+        schema = schema_hash(db)
+    path = SimpleNamespace(primary=primary, state=state)
+    info = primary.stat()
+    grant = {"database_id": "adoption-fixture", "business_commit": "base", "schema_sha256": schema,
+             "document_sha256": "f" * 64, "repository_id": "a" * 64,
+             "primary_file_identity": f"{info.st_dev}:{info.st_ino}"}
+    monkeypatch.setattr(activation, "read_pinned_grant", lambda root: (path, grant))
+    monkeypatch.setattr(activation, "_verify_adoption_authority", lambda paths, grant: grant["repository_id"])
+    monkeypatch.setattr(activation, "_verify_window", lambda grant: None)
+    return primary, state, grant
+
+
+def test_production_adoption_resumes_at_same_head_and_same_baseline(tmp_path, adoption_fixture):
+    primary, state, grant = adoption_fixture
+    with pytest.raises(RuntimeError, match="baseline-head-published"):
+        activation.bootstrap_production_epoch(tmp_path, failpoint=fail_at("baseline-head-published"))
+    first, rows = read(primary)
+    assert rows == [(1, b"\x01")]
+    assert first["business_commit"] == "base" and first["sequence"] == 0
+    assert (state / "production-adoption-intent.json").is_file()
+    assert not (state / "production-adoption-receipt.json").exists()
+    receipt = activation.bootstrap_production_epoch(tmp_path)
+    assert receipt == activation.bootstrap_production_epoch(tmp_path)
+    assert receipt["head"] == first
+    assert receipt["legacy_table_count"] == 2
+    assert read(state / "baseline" / "baseline.sqlite3") == (first, rows)
+    assert not (state / "working.sqlite3").exists()
+    grant["document_sha256"] = "e" * 64
+    with pytest.raises(RecoveryError, match="INTENT_MISMATCH"):
+        activation.bootstrap_production_epoch(tmp_path)
+
+
+def test_production_adoption_refuses_same_commit_with_drifted_rows(tmp_path, adoption_fixture):
+    primary, state, _ = adoption_fixture
+    with pytest.raises(RuntimeError, match="baseline-head-published"):
+        activation.bootstrap_production_epoch(tmp_path, failpoint=fail_at("baseline-head-published"))
+    with closing(sqlite3.connect(primary)) as db, db:
+        db.execute("UPDATE items SET value=x'02'")
+    with pytest.raises(RecoveryError, match="LEGACY_DATA_CHANGED"):
+        activation.bootstrap_production_epoch(tmp_path)
+    assert not (state / "production-adoption-receipt.json").exists()
+
+
+def test_production_adoption_rechecks_head_inside_writer_lock(tmp_path, adoption_fixture, monkeypatch):
+    primary, state, _ = adoption_fixture
+    initialize = Epoch.initialize
+
+    def drift(epoch, **kwargs):
+        with closing(sqlite3.connect(primary)) as db, db:
+            db.execute("INSERT INTO commit_batches VALUES('late', '2026-01-02', 'COMMITTED')")
+        return initialize(epoch, **kwargs)
+
+    monkeypatch.setattr(Epoch, "initialize", drift)
+    with pytest.raises(RecoveryError, match="PRIMARY_HEAD_CHANGED"):
+        activation.bootstrap_production_epoch(tmp_path)
+    assert not (state / "production-adoption-receipt.json").exists()
+    with closing(sqlite3.connect(primary)) as db:
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (HEAD_TABLE,)).fetchone() is None
 
 
 def test_legacy_rollback_keeps_latest_commit_and_rejects_stale_restore(tmp_path):
@@ -417,8 +491,10 @@ def test_v51_worker_upload_failure_preserves_commit_and_blocks_backlog(epoch):
 
 
 def test_v51_worker_resumes_interrupted_original_prefix_after_later_commit(epoch):
+    from threading import Event
+
     from action_tracker.operations.storage_v5_archive import pending_prefix_sequences
-    from action_tracker.operations.storage_v51_worker import StorageArchiveCoordinator
+    from action_tracker.operations.storage_v51_worker import StorageArchiveCoordinator, serve_archive_worker
 
     repository = Repository()
     append(epoch, "02")
@@ -434,7 +510,9 @@ def test_v51_worker_resumes_interrupted_original_prefix_after_later_commit(epoch
         return {"receipt": archive_epoch(selected, repository, upload_limit_bytes=1024**2, **options)}
 
     restarted = StorageArchiveCoordinator(epoch, {}, {}, execute)
-    report = restarted.tick(force=True)
+    stop = Event()
+    stop.wait = lambda _: True
+    report = serve_archive_worker(restarted, poll_seconds=1, stop=stop)["outcome"]
     assert report["state"] == "ARCHIVED", report
     assert report["last_archived_sequence"] == 2
     assert not pending_prefix_sequences(epoch)

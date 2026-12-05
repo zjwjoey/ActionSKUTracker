@@ -1,14 +1,16 @@
 from types import SimpleNamespace
 from dataclasses import replace
+from threading import Event
 
 import pytest
 
 from action_tracker.operations.storage_lifecycle import create_candidate
-from action_tracker.operations.storage_v51_worker import configured_coordinator
+from action_tracker.operations.backup_sets import read_json, validate_seal
+from action_tracker.operations.storage_v51_worker import SERVICE_STATE, configured_coordinator, serve_archive_worker
 from action_tracker.operations.storage_v52_worker import configure_lifecycle
 from action_tracker.operations.storage_v5_capacity import Budget, CapacityExceeded
 from action_tracker.operations.storage_v5_cli import backend_config
-from action_tracker.operations.storage_v5_epoch import Epoch, RecoveryError
+from action_tracker.operations.storage_v5_epoch import Epoch, RecoveryError, epoch_lock
 from action_tracker.operations.storage_v5_external_archive import configured_external_archive
 
 
@@ -56,6 +58,41 @@ def test_external_repository_requires_owned_pair_and_separate_capacity(tmp_path)
 
 def test_worker_keeps_lifecycle_disabled_by_default(tmp_path):
     assert configure_lifecycle(SimpleNamespace(scratch=tmp_path), {}, lambda *args: None) is None
+
+
+def test_archive_service_keeps_single_supervisor_and_recovers_after_a_busy_tick(tmp_path):
+    stop = Event()
+    calls = []
+
+    def tick(*, force):
+        calls.append(force)
+        if len(calls) == 1:
+            raise RecoveryError("RECOVERY_WRITER_ACTIVE")
+        with pytest.raises(RecoveryError, match="RECOVERY_WRITER_ACTIVE"):
+            with epoch_lock(tmp_path / "archive-service.lock"):
+                pytest.fail("Two supervisors acquired the same service lock")
+        stop.set()
+        return {"state": "ARCHIVED", "last_archived_sequence": 3}
+
+    coordinator = SimpleNamespace(epoch=SimpleNamespace(root=tmp_path), tick=tick)
+    result = serve_archive_worker(coordinator, poll_seconds=1, stop=stop)
+    assert calls == [True, True]
+    assert result["phase"] == "STOPPED"
+    assert result["outcome"] == {"state": "ARCHIVED", "last_archived_sequence": 3}
+    assert validate_seal(read_json(tmp_path / "archive-service.json"), SERVICE_STATE) == result
+
+
+def test_archive_service_reports_fatal_failure_and_releases_supervisor_lock(tmp_path):
+    def tick(**_):
+        raise RecoveryError("ARCHIVE_BINDING_CHANGED")
+
+    coordinator = SimpleNamespace(epoch=SimpleNamespace(root=tmp_path), tick=tick)
+    with pytest.raises(RecoveryError, match="BINDING_CHANGED"):
+        serve_archive_worker(coordinator, poll_seconds=1)
+    health = validate_seal(read_json(tmp_path / "archive-service.json"), SERVICE_STATE)
+    assert health["phase"] == "FAILED" and health["error_type"] == "RecoveryError"
+    with epoch_lock(tmp_path / "archive-service.lock"):
+        assert health["outcome"] is None
 
 
 @pytest.mark.parametrize("section, setting", [
