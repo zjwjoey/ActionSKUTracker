@@ -268,3 +268,6 @@ tests/test_qualified_light_firstaid_scent.py
 tests/test_oven_mitt_own_field.py
 
 tests/test_repair75_precision.py
+tests/test_sqlite_backup_manager.py
+tests/test_inventory_historical_action_backups.py
+tests/test_recovery_projections.py

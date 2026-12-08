@@ -423,7 +423,9 @@ def commit_daily_bundle(cfg: Mapping[str, Any], bundle: CommitBundle, *, mode: s
     role = "PRIMARY" if resolved_mode == "SQLITE_PRIMARY" else "SHADOW"
     path = database_path(cfg)
     threshold = float((cfg.get("qa") or {}).get("max_localization_coverage_drop", 0.5))
-    writer = ProductionWriter(path, role=role, localization_drop_threshold=threshold)
+    from ..operations.batch_staging import staging_from_config
+    staging = staging_from_config(cfg, path) if role == "PRIMARY" else None
+    writer = ProductionWriter(path, role=role, localization_drop_threshold=threshold, staging=staging)
     if bundle.base_commit_id is None:
         # The writer performs the actual optimistic check.  This branch merely
         # makes the intent explicit and keeps first-commit behavior deterministic.

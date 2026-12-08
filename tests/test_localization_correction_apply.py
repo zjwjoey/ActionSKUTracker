@@ -101,3 +101,118 @@ def test_active_primary_patch_schema_adapter_supports_full_lifecycle(tmp_path):
     append_patch_event(path, patch_id="active-p1", event_type="PATCH_REVOKED", actor="human", evidence={"reason": "correction", "superseding_patch_id": "active-p2"})
     with connect(path) as db:
         assert [row[0] for row in db.execute("SELECT event_type FROM localization_patch_events WHERE patch_id='active-p1' ORDER BY occurred_at")] == ["PATCH_CREATED", "PATCH_APPROVED", "PATCH_APPLIED", "PATCH_REVOKED"]
+
+
+def test_managed_patch_apply_keeps_approval_and_ledger_in_step(tmp_path):
+    from datetime import date
+    from action_tracker.database.storage_ledger import initialize_storage_ledger
+    from action_tracker.operations.backup_manager import BackupManager
+    from action_tracker.operations.backup_restore import BackupRestoreManager
+    from action_tracker.operations.batch_recovery import BatchRecovery
+    from action_tracker.operations.batch_staging import BatchStagingManager
+
+    path = _primary(tmp_path)
+    with connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        initialize_storage_ledger(db)
+    manager = BackupManager(path, tmp_path / "archive", reserve_bytes=0)
+    manager.run(date(2026, 12, 8))
+    staging = BatchStagingManager(manager.root / "batches")
+    _patch(path, "managed-desc", "description", "旧描述", "新描述")
+    result = apply_approved_localization_patches(
+        path, patch_ids=["managed-desc"], expected_base_commit_id="C1", actor="human",
+        run_id="managed-apply", staging=staging,
+    )
+    prepared = staging.read("managed-apply")
+    with connect(path) as db:
+        row = db.execute("SELECT commit_id,payload_hash FROM storage_commit_ledger").fetchone()
+        assert tuple(row) == (result["commit_id"], prepared.payload_hash)
+        assert db.execute("SELECT description FROM product_localizations WHERE language='zh'").fetchone()[0] == "新描述"
+    path.rename(path.with_suffix(".offline"))
+    recovery = BatchRecovery(BackupRestoreManager(manager, tmp_path / "recovery"), staging)
+    report = recovery.restore_and_replay("chinese-recovered.sqlite3")
+    assert report["latest_commit_id"] == result["commit_id"]
+    with connect(Path(report["target"])) as db:
+        assert db.execute("SELECT description FROM product_localizations WHERE language='zh'").fetchone()[0] == "新描述"
+
+
+def test_twenty_business_tasks_share_daily_backup_and_replay_in_order(tmp_path):
+    from datetime import date
+
+    from action_tracker.data_quality.collection import evaluate_and_persist
+    from action_tracker.database.integration import commit_daily_bundle
+    from action_tracker.database.production import CommitBundle, apply_detail_corrections
+    from action_tracker.database.storage_ledger import initialize_storage_ledger
+    from action_tracker.operations.backup_manager import BackupManager
+    from action_tracker.operations.backup_restore import BackupRestoreManager
+    from action_tracker.operations.batch_recovery import BatchRecovery
+    from action_tracker.operations.batch_staging import BatchStagingManager
+    from action_tracker.operations.storage_foundation import StorageError
+
+    path = _primary(tmp_path)
+    with connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        initialize_storage_ledger(db)
+    manager = BackupManager(path, tmp_path / "archive", reserve_bytes=0)
+    baseline = manager.run(date(2026, 12, 8))
+    staging = BatchStagingManager(manager.root / "batches")
+    cfg = {"storage": {"mode": "SQLITE_PRIMARY", "db_path": path},
+           "sqlite_backup_v1": {"enabled": True, "source_db": path, "archive_root": manager.root}}
+    head = "C1"
+    for kind, field, initial, count in (("repair", "description", "旧描述", 6),
+                                        ("apply", "name", "旧名", 5)):
+        value = initial
+        for i in range(count):
+            batch_id = f"{kind}-{i}"
+            target_value = f"{field} {i}"
+            patch_id = f"patch-{batch_id}"
+            _patch(path, patch_id, field, value, target_value, base=head)
+            result = apply_approved_localization_patches(
+                path, patch_ids=[patch_id], expected_base_commit_id=head, actor="human",
+                run_id=batch_id, staging=staging,
+            )
+            head, value = result["commit_id"], target_value
+
+    for i in range(5):
+        run_id = f"daily-{i}"
+        run_date = f"2026-12-{i + 1:02d}"
+        report = {"run_date": run_date, "qa_state": "PASS", "sitemap_unique": 100,
+                  "listing_unique": 100, "current_valid": 100, "price_coverage": 1.0,
+                  "cat2_coverage": 1.0, "description_coverage": 1.0, "detail_failure_rate": 0.0,
+                  "category_coverage": {f"cat-{j}": True for j in range(15)}}
+        quality = evaluate_and_persist(path, run_id, report)
+        bundle = CommitBundle(run_id=run_id, observation_date=run_date, qa_state="PASS",
+                              run_record={**report, "collection_metrics_hash": quality.metrics_hash},
+                              base_commit_id=head, collection_quality_state=quality.state,
+                              requires_collection_integrity=True)
+        head = commit_daily_bundle(cfg, bundle)
+        assert commit_daily_bundle(cfg, bundle) == head
+
+    for i in range(4):
+        detail = apply_detail_corrections(
+            path, parent_run_id=run_id, details_by_sku={"1001": {"spec_es": f"{20 + i} cm"}},
+            mode="APPLY", staging=staging,
+        )
+        head, run_id = detail["commit_id"], detail["correction_run_id"]
+
+    batches = list(staging.inventory())
+    assert len(batches) == 20
+    assert len(list((manager.root / "backups").glob("*.sqlite3"))) == 1
+    assert manager.run(date(2026, 12, 8))["backup_id"] == baseline["backup_id"]
+    assert {batch.read_receipt()["commit_sequence"] for batch in batches} == set(range(1, 21))
+    with pytest.raises(StorageError, match="STORAGE_BATCH_PAYLOAD_CONFLICT"):
+        staging.stage(batch_id="repair-0", source_type="LOCALIZATION_PATCH_APPLY", base_commit_id="C1",
+                      payload={"changed": True}, qa_evidence={"state": "PASS"},
+                      source_manifest={"source": "different"})
+
+    recovery = BatchRecovery(BackupRestoreManager(manager, tmp_path / "isolated"), staging)
+    result = recovery.restore_and_replay("twenty-batches.sqlite3")
+    assert result["latest_commit_id"] == head
+    assert len(result["applied_batches"]) == 20
+    assert result["commit_sequence"] == 20
+    with connect(Path(result["target"])) as db:
+        assert db.execute("SELECT spec FROM product_localizations WHERE language='es'").fetchone()[0] == "23 cm"
+        assert db.execute("SELECT name FROM product_localizations WHERE language='zh'").fetchone()[0] == "name 4"
+    current = manager.run(date(2026, 12, 9))
+    assert set(current["covered_batches"]) == {batch.batch_id for batch in batches}
+    assert len(list((manager.root / "backups").glob("*.sqlite3"))) == 1

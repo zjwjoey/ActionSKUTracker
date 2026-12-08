@@ -65,6 +65,17 @@ storage:
   mode: SQLITE_PRIMARY
   db_path: runtime/db/action_tracker.db
 
+# Unified local SQLite backup is enabled only after activation and rehearsal.
+sqlite_backup_v1:
+  enabled: false
+  archive_root: null
+  source_db: null
+  restore_root: null
+  keep_latest: 1
+  timezone: Asia/Shanghai
+  max_backup_age_hours: 48
+  max_batch_staging_bytes: null
+
 # Storage Foundation P1 is operator driven. These settings never enable cleanup
 # or relocation in data-update. Archive offline means ASSET_UNAVAILABLE.
 storage_foundation:

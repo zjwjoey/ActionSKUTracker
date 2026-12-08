@@ -125,6 +125,24 @@ def projection_audit(db_path: Path, projections: dict[str, Path]) -> dict:
             "stable": stable, "export_sync": sync, "projections": checks}
 
 
+def copy_database_pages(source: sqlite3.Connection, destination: Path, *,
+                        max_seconds: float) -> None:
+    """Copy a consistent online SQLite image to an exclusively reserved file."""
+    started = time.monotonic()
+    target = sqlite3.connect(destination)
+    try:
+        target.execute("PRAGMA cache_size=-16384")
+
+        def progress(_status, _remaining, _total):
+            if time.monotonic() - started > max_seconds:
+                raise StorageError("BACKUP_TIME_BUDGET_EXCEEDED")
+
+        source.backup(target, pages=256, progress=progress, sleep=0.01)
+        target.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        target.close()
+
+
 def verified_backup(source: Path, destination: Path, *, run_id: str,
                     code_version: str | None = None, max_seconds: float = 180) -> dict:
     """One immutable Backup API artifact; no permanent restore-check duplicate."""
@@ -162,7 +180,6 @@ def verified_backup(source: Path, destination: Path, *, run_id: str,
         destination.open("xb").close()
     except FileExistsError as exc:
         raise StorageError("BACKUP_ALREADY_EXISTS") from exc
-    started = time.monotonic()
     signature = source_signature(source)
     try:
         with read_database(source) as src:
@@ -173,15 +190,7 @@ def verified_backup(source: Path, destination: Path, *, run_id: str,
                     m.get("schema_version") == "2.0.0" and
                     m.get("database_role") in {"PRIMARY", "SHADOW"}):
                 raise StorageError("BACKUP_METADATA_INVALID")
-            dst = sqlite3.connect(destination)
-            try:
-                def progress(_status, _remaining, _total):
-                    if time.monotonic() - started > max_seconds:
-                        raise StorageError("BACKUP_TIME_BUDGET_EXCEEDED")
-                src.backup(dst, pages=256, progress=progress, sleep=0.01)
-                dst.execute("PRAGMA journal_mode=DELETE")
-            finally:
-                dst.close()
+            copy_database_pages(src, destination, max_seconds=max_seconds)
             after = database_identity(src)
             source_changed = src.execute("PRAGMA data_version").fetchone()[0] != data_version
         with read_database(destination, immutable=True) as check:

@@ -26,6 +26,10 @@ def main(argv=None):
     for name in ('candidates', 'references', 'context', 'out'):
         plan.add_argument('--' + name, required=True)
     plan.add_argument('--observation-seconds', type=int, default=86400)
+    batch_plan = commands.add_parser('batch-payload-plan')
+    for name in ('primary', 'archive-root', 'batch-id', 'retention-release', 'references', 'context', 'out'):
+        batch_plan.add_argument('--' + name, required=True)
+    batch_plan.add_argument('--observation-seconds', type=int, default=86400)
     request = commands.add_parser('approval-request')
     request.add_argument('--plan', required=True)
     request.add_argument('--out', required=True)
@@ -67,6 +71,11 @@ def main(argv=None):
             result = engine.record_disposition(engine.read_json(args.decision))
         elif args.command == 'plan':
             result = engine.prepare_plan(engine.read_json(args.candidates), engine.read_json(args.references),
+                engine.read_json(args.context), observation_seconds=args.observation_seconds)
+        elif args.command == 'batch-payload-plan':
+            candidate = engine.batch_payload_candidate(args.primary, args.archive_root, args.batch_id,
+                                                       args.retention_release)
+            result = engine.prepare_plan([candidate], engine.read_json(args.references),
                 engine.read_json(args.context), observation_seconds=args.observation_seconds)
         elif args.command == 'approval-request':
             result = engine.approval_request(engine.read_json(args.plan))

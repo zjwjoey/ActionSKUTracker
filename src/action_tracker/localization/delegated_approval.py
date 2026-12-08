@@ -15,6 +15,7 @@ from typing import Any, Mapping
 from .contracts import SOURCE_TO_CANONICAL, CANONICAL_TO_SOURCE
 from .hashes import value_hash
 from ..services.hashing import localization_source_hash
+from ..operations.storage_foundation import sha256_file
 
 ACTOR = "service:historical-localization-review"
 VERSION = "HISTORICAL_OWNER_DELEGATION_V1"
@@ -50,7 +51,8 @@ def validate_delegation(grant, actor):
     return delegation_hash(grant)
 
 
-def validate_delegated_revision(db, grant, *, actor, revision_id, require_approved=True, allow_stale_unit=False):
+def validate_delegated_revision(db, grant, *, actor, revision_id, require_approved=True,
+                                allow_stale_unit=False, evidence_copies=None):
     grant_hash = validate_delegation(grant, actor)
     review = grant["reviews"].get(revision_id)
     if not isinstance(review, Mapping) or review.get("semantic_status") != "PASS":
@@ -59,8 +61,9 @@ def validate_delegated_revision(db, grant, *, actor, revision_id, require_approv
         raise PermissionError("DELEGATION_SOURCE_NOT_VERIFIED")
     if not review.get("evidence_ref") or not review.get("evidence_sha256"):
         raise PermissionError("DELEGATION_SOURCE_EVIDENCE_MISSING")
-    evidence_file = Path(str(review["evidence_ref"]))
-    if not evidence_file.is_file() or hashlib.sha256(evidence_file.read_bytes()).hexdigest() != review["evidence_sha256"]:
+    evidence_digest = review["evidence_sha256"]
+    evidence_file = (evidence_copies or {}).get(evidence_digest) or Path(str(review["evidence_ref"]))
+    if not evidence_file.is_file() or sha256_file(evidence_file) != evidence_digest:
         raise PermissionError("DELEGATION_EVIDENCE_HASH_MISMATCH")
     row = db.execute("""SELECT s.official_sku,s.source_hash,u.field_name,u.source_text,
         u.current_revision_id,u.freshness_status,r.target_text,r.target_hash,

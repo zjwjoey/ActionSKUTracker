@@ -10,6 +10,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from .connection import connect
+from ..operations.batch_staging import BatchStagingManager, commit_staged_transaction, require_managed_staging
 from .production import ProductionDatabaseError, supersede_older_export_sync
 
 
@@ -36,7 +37,8 @@ def validate_original_price_absence(item: dict, product: dict, business_date: st
 
 
 def apply_verified_original_price_absence(path: Path, *, items: list[dict],
-        expected_base_commit_id: str, business_date: str, dry_run: bool = False) -> dict:
+        expected_base_commit_id: str, business_date: str, dry_run: bool = False,
+        staging: BatchStagingManager | None = None) -> dict:
     """Only original_price may change; evidence/QA/base are checked atomically."""
     with connect(Path(path)) as db:
         role = db.execute("SELECT value FROM schema_metadata WHERE key='database_role'").fetchone()
@@ -79,9 +81,20 @@ def apply_verified_original_price_absence(path: Path, *, items: list[dict],
         if dry_run:
             db.rollback()
             return {"status": "PREVIEW", "ready_fields": len(pending), "production_writes": 0, **payload}
+        require_managed_staging(db, staging)
         now = datetime.now(timezone.utc).isoformat()
         run_id = f"original_price_clear_{business_date.replace('-', '')}_{digest[:12]}"
         commit_id = f"{business_date}_{run_id}_{digest[:12]}"
+        batch = None
+        if staging is not None:
+            batch = staging.stage(
+                batch_id=run_id, source_type="VERIFIED_ORIGINAL_PRICE_CLEAR",
+                base_commit_id=expected_base_commit_id,
+                payload={"items": items, "business_date": business_date},
+                qa_evidence={"state": "PASS", "changes": payload["changes"]},
+                source_manifest={"official_evidence_hash": digest},
+            )
+            now = batch.created_at_utc
         db.execute("INSERT INTO runs(run_id,run_date,status,qa_state,dry_run,started_at,ended_at,schema_version) VALUES(?,?,'COMMITTED','PASS',0,?,?,'2.0.0')", (run_id,business_date,now,now))
         db.execute("INSERT INTO run_evidence(run_id,snapshot_path,snapshot_hash,evidence_json) VALUES(?,NULL,?,?)", (run_id,digest,json.dumps(payload,ensure_ascii=False,sort_keys=True)))
         db.execute("INSERT INTO commit_batches(commit_id,run_id,base_commit_id,bundle_hash,schema_version,started_at,committed_at,product_count,observation_count,price_event_count,event_count,status) VALUES(?,?,?,?,'2.0.0',?,?,?,0,0,?,'COMMITTED')", (commit_id,run_id,head[0],digest,now,now,len(pending),len(pending)))
@@ -95,6 +108,6 @@ def apply_verified_original_price_absence(path: Path, *, items: list[dict],
             raise ProductionDatabaseError("PRICE_CORRECTION_INTEGRITY_FAILED")
         db.execute("INSERT INTO export_sync(commit_id,status) VALUES(?,'PENDING')",(commit_id,))
         supersede_older_export_sync(db,commit_id)
-        db.commit()
+        commit_staged_transaction(db, batch, commit_id)
         return {"status": "SUCCESS", "commit_id": commit_id, "run_id": run_id,
                 "applied_fields": len(pending), "applied_skus": len(pending), "price_history_events": 0}

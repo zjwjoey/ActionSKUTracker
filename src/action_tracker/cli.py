@@ -305,6 +305,10 @@ def build_parser() -> argparse.ArgumentParser:
     rr.add_argument("--run-id", required=True)
     rr.add_argument("--commit-id", required=True)
     rr.add_argument("--date", required=True)
+    backup = sub.add_parser("backup", help="本地 SQLite 备份、核验及独立恢复")
+    backup.add_argument("--config", required=True)
+    from .operations.sqlite_backup_cli import add_commands
+    add_commands(backup)
     sf = sub.add_parser("storage-foundation", help="存储一致性、备份基线及只读保留预览")
     sfsub = sf.add_subparsers(dest="storage_action", required=True)
     sa = sfsub.add_parser("audit", help="只读核对当前head与Master/State Hash")
@@ -373,6 +377,17 @@ def main(argv=None) -> int:
         if args.sku:
             result.update(sku=args.sku, entries=entries)
         print(json.dumps(result,ensure_ascii=True))
+        return 0
+    if args.command == "backup":
+        import sqlite3
+        from .operations.sqlite_backup_cli import run_command
+        from .operations.storage_foundation import StorageError
+        try:
+            result = run_command(args)
+        except (StorageError, OSError, ValueError, KeyError, sqlite3.Error) as exc:
+            print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, default=str))
         return 0
     if args.command == "storage-foundation":
         from .operations.storage_cli import run_storage_command
@@ -1084,8 +1099,18 @@ def main(argv=None) -> int:
                     enabled = bool((cfg.get("knowledge") or {}).get("production_apply_enabled")) and bool((cfg.get("localization") or {}).get("production_apply_enabled"))
                     if not enabled:
                         raise PermissionError("LOCALIZATION_PRODUCTION_APPLY_DISABLED")
+                    from .operations.batch_staging import managed_recovery_receipt, staging_from_config
+                    managed_recovery_receipt(cfg, db_path)
+                    staging = staging_from_config(cfg, db_path)
                     staged = store.stage_approved_registry_patches(expected_base_commit_id=args.base_commit_id, actor=args.actor)
-                    applied = apply_approved_localization_patches(db_path, patch_ids=staged["patch_ids"], expected_base_commit_id=args.base_commit_id, actor="service:translation-apply", run_id=args.run_id or "translation_registry_apply") if staged["patch_ids"] else {"status": "NOOP", "applied_fields": 0}
+                    fallback_run = "translation_registry_apply"
+                    if staging is not None:
+                        fallback_run += f"_{args.base_commit_id}"
+                    applied = apply_approved_localization_patches(
+                        db_path, patch_ids=staged["patch_ids"], expected_base_commit_id=args.base_commit_id,
+                        actor="service:translation-apply", run_id=args.run_id or fallback_run,
+                        staging=staging,
+                    ) if staged["patch_ids"] else {"status": "NOOP", "applied_fields": 0}
                     result = {"staged": staged, "applied": applied, "production_writes": True}
             else:
                 if not args.run_id:

@@ -20,6 +20,7 @@ from action_tracker.localization.contracts import SourceFacts, CANONICAL_TO_SOUR
 from action_tracker.localization.delegated_approval import ACTOR, VERSION
 from action_tracker.localization.hashes import value_hash
 from action_tracker.localization.history_audit import verified_backup
+from action_tracker.operations.batch_staging import managed_recovery_receipt, staging_from_config
 from action_tracker.localization.history_recovery import build_historical_source_bundle
 from action_tracker.localization.product_family import context_for_field
 from action_tracker.localization.qa import guard_translation
@@ -149,7 +150,11 @@ def main():
     parser.add_argument("--rebind-kept-values", action="store_true",
                         help="Restore approved source bindings for independently reviewed KEEP values through existing immutable noop patches")
     args = parser.parse_args()
-    cfg = load_settings(); cfg["storage"] = {**cfg.get("storage", {}), "mode": "SQLITE_PRIMARY", "db_path": args.database}
+    cfg = load_settings()
+    policy = cfg.get("sqlite_backup_v1") or {}
+    if policy.get("source_db") and Path(policy["source_db"]).resolve() != args.database.resolve():
+        cfg["sqlite_backup_v1"] = {"enabled": False}
+    cfg["storage"] = {**cfg.get("storage", {}), "mode": "SQLITE_PRIMARY", "db_path": args.database}
     for key in ("state", "temp", "backups", "exports"):
         cfg["paths"][key] = args.projection_root / key
     cfg["paths"]["master"] = args.projection_root / "master" / "Action_Master.xlsx"
@@ -158,14 +163,17 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     lock = RunLock(cfg["paths"]["state"]); lock.acquire("historical-reviewed-pilot", command="historical-localization")
     try:
-        backup = verified_backup(args.database, args.backup) if args.backup else None
+        staging = staging_from_config(cfg, args.database)
+        backup = managed_recovery_receipt(cfg, args.database)
+        if backup is None and args.backup:
+            backup = verified_backup(args.database, args.backup)
         source_result = None
         if args.source_manifest:
             source_rows = [json.loads(line) for line in args.source_manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
             bundle, source_result = build_historical_source_bundle(args.database, source_rows,
                 run_id=("historical_source_pilot_100_20261009" if args.batch_id == "historical_reviewed_pilot_20261009" else args.batch_id + "_source"), base_commit_id=ProductionRepository(args.database).current_head(), run_date="2026-10-09")
             if source_result["recovered_fields"]:
-                source_result["commit_id"] = ProductionWriter(args.database, role="PRIMARY").commit(bundle)
+                source_result["commit_id"] = ProductionWriter(args.database, role="PRIMARY", staging=staging).commit(bundle)
             (args.output / "source_recovery.json").write_text(json.dumps(source_result, ensure_ascii=False, indent=2), encoding="utf-8")
         runtime = build_translation_runtime(cfg, db_path=args.database, allow_provider=False)
         repo = ProductionRepository(args.database)
@@ -253,7 +261,7 @@ def main():
             if staged["stale_source_rows"]: raise ValueError("PILOT_STALE_SOURCE")
             if staged["patch_ids"]:
                 result = apply_approved_localization_patches(args.database, patch_ids=staged["patch_ids"],
-                    expected_base_commit_id=head, actor="service:historical-localization-apply", run_id=args.batch_id, delegated_approval=grant)
+                    expected_base_commit_id=head, actor="service:historical-localization-apply", run_id=args.batch_id, delegated_approval=grant, staging=staging)
         head = repo.current_head()
         with connect(args.database) as db:
             previous_sync = db.execute("SELECT status,master_sha256,known_sha256,offline_sha256 FROM export_sync WHERE commit_id=?", (head,)).fetchone()

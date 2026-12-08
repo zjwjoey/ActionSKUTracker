@@ -410,10 +410,13 @@ class WorkflowV2Runner:
         # integrity, foreign keys and database identity; a plain file copy is
         # not sufficient for a live SQLite database.
         from ..operations.backup import backup_sqlite
+        from ..operations.batch_staging import managed_recovery_receipt
         backup_root = Path((self.cfg.get("paths") or {}).get("backups") or self.root / "backups")
         backup_path = backup_root / "workflow_v2" / self.context.business_date / f"{self.context.workflow_run_id}.sqlite3"
         try:
-            evidence = backup_sqlite(self.temp_db, backup_path, run_id=self.context.workflow_run_id)
+            evidence = managed_recovery_receipt(self.cfg, self.temp_db)
+            if evidence is None:
+                evidence = backup_sqlite(self.temp_db, backup_path, run_id=self.context.workflow_run_id)
         except Exception as exc:
             return StageResult("BLOCKED", {"reason": "PRODUCTION_BACKUP_FAILED", "error": str(exc)}, "PRODUCTION_BACKUP_FAILED")
         _write_json(self.directory / "production_backup.json", evidence)
@@ -632,9 +635,12 @@ class WorkflowV2Runner:
         detail_commit_id = ""
         if details_by_sku:
             from ..database.production import apply_detail_corrections
+            from ..operations.batch_staging import staging_from_config
+            staging = staging_from_config(self.cfg, self.temp_db) if self.production_primary else None
             applied = apply_detail_corrections(
                 self.temp_db, parent_run_id=workflow_run_id,
                 details_by_sku=details_by_sku, mode="APPLY", source_run_date=business_date,
+                staging=staging,
             )
             detail_commit_id = str(applied.get("commit_id") or "")
         return {"records": updated, "detail_commit_id": detail_commit_id,
@@ -823,7 +829,13 @@ class WorkflowV2Runner:
             queue_run_id=self._translation_source_run_id(),
         )
         from ..database.production import apply_approved_localization_patches
-        applied = apply_approved_localization_patches(self.temp_db, patch_ids=staged["patch_ids"], expected_base_commit_id=self.context.source_commit_id, actor="service:workflow-v2-local-canary", run_id=f"{self.context.workflow_run_id}-localization-apply") if staged["patch_ids"] else {"applied_fields": 0}
+        from ..operations.batch_staging import staging_from_config
+        staging = staging_from_config(self.cfg, self.temp_db) if self.production_primary else None
+        applied = apply_approved_localization_patches(
+            self.temp_db, patch_ids=staged["patch_ids"], expected_base_commit_id=self.context.source_commit_id,
+            actor="service:workflow-v2-local-canary", run_id=f"{self.context.workflow_run_id}-localization-apply",
+            staging=staging,
+        ) if staged["patch_ids"] else {"applied_fields": 0}
         # The apply coordinator creates a real immutable commit batch.  Keep
         # that exact ID in the workflow context so export provenance and
         # resume/report consumers never have to infer or reconstruct it.

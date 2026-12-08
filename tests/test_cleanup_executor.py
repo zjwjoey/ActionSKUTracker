@@ -13,11 +13,11 @@ from action_tracker.operations.storage_foundation import StorageError, sha256_fi
 from action_tracker.operations.storage_lifecycle import create_candidate
 
 
-def fixture(tmp_path):
+def fixture(tmp_path, *, source_bytes=b'synthetic bytes only'):
     protected = tmp_path / 'production'; protected.mkdir()
     state = tmp_path / 'executor'
     e.initialize_root(state, [protected])
-    source = tmp_path / 'historical-fixture.txt'; source.write_text('synthetic bytes only', encoding='utf-8')
+    source = tmp_path / 'historical-fixture.txt'; source.write_bytes(source_bytes)
     backup = tmp_path / 'recovery.txt'; backup.write_bytes(source.read_bytes())
     sha = sha256_file(source)
     proof = tmp_path / 'restore-proof.json'
@@ -99,6 +99,34 @@ def test_full_real_file_quarantine_rollback_and_purge(tmp_path):
     assert Path(candidate['alternative_recovery']['path']).is_file()
     assert run(purge)['logical_deleted_bytes'] == 0
     assert 'observed_volume_free_delta_bytes' in outcome['results'][0]
+
+
+def test_batch_quarantine_uses_distinct_paths_for_same_filename(tmp_path):
+    first = tmp_path / 'first'
+    second = tmp_path / 'second'
+    first.mkdir()
+    second.mkdir()
+    candidate_a, references, context = fixture(first)
+    candidate_b, _, _ = fixture(second)
+    candidates = [candidate_a, candidate_b]
+    assert len({Path(candidate['path']).name for candidate in candidates}) == 1
+
+    plan = e.prepare_plan(candidates, references, context, observation_seconds=0)
+    paths = [Path(item['quarantine_path']) for item in plan['items']]
+    assert len(set(paths)) == 2
+    assert [row['state'] for row in run(plan)['results']] == ['QUARANTINED', 'QUARANTINED']
+    assert all(path.is_file() for path in paths)
+
+    run(e.transition_plan(plan, action='ROLLBACK'))
+    assert all(sha256_file(candidate['path']) == candidate['sha256'] for candidate in candidates)
+    assert all(not path.exists() for path in paths)
+
+
+def test_sqlite_signature_requires_database_identity_even_with_text_extension(tmp_path):
+    candidate, references, context = fixture(tmp_path, source_bytes=b'SQLite format 3\0' + bytes(512))
+    with pytest.raises(StorageError, match='DATABASE_IDENTITY_OR_INTEGRITY_CHANGED'):
+        e.prepare_plan([candidate], references, context)
+    assert Path(candidate['path']).is_file()
 
 
 def test_execution_is_disabled_by_default(tmp_path):

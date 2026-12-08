@@ -295,3 +295,56 @@ def test_legacy_baseline_rebuilds_incompatible_v1_database_atomically(tmp_path: 
     status = database_status(db)
     assert status["metadata"]["schema_family"] == "ACTION_SQLITE_DATA"
     assert status["products"] == 1
+
+
+def test_managed_daily_write_requires_stage_and_appears_in_published_backup(tmp_path):
+    from datetime import date
+
+    from action_tracker.database.integration import commit_daily_bundle
+    from action_tracker.database.storage_ledger import initialize_storage_ledger
+    from action_tracker.operations.backup_manager import BackupManager
+    from action_tracker.operations.storage_foundation import StorageError
+
+    path = tmp_path / "primary.db"
+    writer = ProductionWriter(path, role="PRIMARY")
+    initial = writer.commit(_bundle("old"))
+    with connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        initialize_storage_ledger(db)
+    with pytest.raises(StorageError, match="STORAGE_V1_STAGING_REQUIRED"):
+        writer.commit(_bundle("managed", base=initial))
+
+    archive = tmp_path / "archive"
+    manager = BackupManager(path, archive, reserve_bytes=0)
+    manager.run(date(2026, 12, 8))
+    config = {"storage": {"mode": "SQLITE_PRIMARY", "db_path": path},
+              "sqlite_backup_v1": {"enabled": True, "archive_root": archive, "source_db": path}}
+    payload = _bundle("managed", base=initial)
+    commit_id = commit_daily_bundle(config, payload)
+    assert commit_daily_bundle(config, payload) == commit_id
+    receipt = manager.run(date(2026, 12, 9))
+    assert receipt["latest_commit_id"] == commit_id
+    assert set(receipt["covered_batches"]) == {"managed"}
+
+
+def test_storage_migration_requires_same_head_and_a_separately_restorable_rollback(tmp_path):
+    from action_tracker.operations.storage_foundation import StorageError, verified_backup
+    from action_tracker.operations.storage_migration import prepare_storage_migration
+
+    source = tmp_path / "primary.sqlite3"
+    head = ProductionWriter(source, role="PRIMARY").commit(_bundle())
+    rollback = tmp_path / "rollback.sqlite3"
+    verified_backup(source, rollback, run_id="migration-fixture")
+    options = dict(source=source, rollback=rollback, state=tmp_path / "state",
+                   scratch=tmp_path / "restore-scratch", expected_head=head)
+    assert prepare_storage_migration(**options)["status"] == "PREVIEW_ONLY"
+    with connect(source) as db:
+        assert db.execute("SELECT 1 FROM schema_metadata WHERE key='database_id'").fetchone() is None
+    with pytest.raises(StorageError, match="MIGRATION_ROLLBACK_RECEIPT_INVALID"):
+        prepare_storage_migration(**{**options, "expected_head": "wrong"}, initialize=True)
+    result = prepare_storage_migration(**options, initialize=True)
+    assert result["status"] == "INITIALIZED"
+    assert result["rollback_restore"]["status"] == "PASS"
+    assert result["head"] == head
+    with connect(source) as db:
+        assert db.execute("SELECT value FROM schema_metadata WHERE key='database_id'").fetchone()[0] == result["database_id"]

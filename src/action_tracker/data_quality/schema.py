@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Additive schema for Data Quality & Integrity V1."""
 
+import sqlite3
 from pathlib import Path
 from ..database.connection import connect
 from ..database.schema import migrate_v2
@@ -106,19 +107,24 @@ def ensure_data_quality_schema(path: Path, *, role: str = "SHADOW") -> None:
             pass
     migrate_v2(path, role=role)
     with connect(path) as db:
-        db.executescript(DATA_QUALITY_DDL)
-        # Additive closure fields.  Existing V1 databases remain readable and
-        # no product facts are rewritten by this migration.
-        for table, column, definition in (
-            ("collection_quality_metrics", "observation_date", "TEXT"),
-            ("repair_candidates", "repair_action", "TEXT NOT NULL DEFAULT 'NO_AUTOMATIC_REPAIR'"),
-            ("repair_candidates", "applied_by", "TEXT"),
-            ("repair_candidates", "applied_at", "TEXT"),
-            ("repair_candidates", "verified_by", "TEXT"),
-            ("repair_candidates", "verified_at", "TEXT"),
-        ):
-            try:
-                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-            except Exception as exc:
-                if "duplicate column" not in str(exc).lower():
-                    raise
+        ensure_data_quality_schema_in_connection(db)
+
+
+def ensure_data_quality_schema_in_connection(db: sqlite3.Connection) -> None:
+    """Install the same additive schema without committing the caller's transaction."""
+    # executescript() can commit a pending SQLite transaction, which would
+    # separate the storage baseline from the tables its writer expects.
+    for statement in DATA_QUALITY_DDL.split(";"):
+        if statement.strip():
+            db.execute(statement)
+    additions = (
+        ("collection_quality_metrics", "observation_date", "TEXT"),
+        ("repair_candidates", "repair_action", "TEXT NOT NULL DEFAULT 'NO_AUTOMATIC_REPAIR'"),
+        ("repair_candidates", "applied_by", "TEXT"),
+        ("repair_candidates", "applied_at", "TEXT"),
+        ("repair_candidates", "verified_by", "TEXT"),
+        ("repair_candidates", "verified_at", "TEXT"),
+    )
+    for table, column, definition in additions:
+        if column not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")

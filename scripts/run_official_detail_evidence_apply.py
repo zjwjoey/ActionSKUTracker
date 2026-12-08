@@ -16,6 +16,7 @@ from action_tracker.database.production import apply_detail_corrections
 from action_tracker.database.repository import ProductionRepository
 from action_tracker.exporting.service import validate_source_records, validate_spanish_source_fields
 from action_tracker.localization.history_audit import verified_backup
+from action_tracker.operations.batch_staging import managed_recovery_receipt, staging_from_config
 from action_tracker.products.parser import normalize_verified_specification_rows
 from action_tracker.services.runtime import RunLock
 from action_tracker.services.hashing import localization_source_hash
@@ -67,14 +68,17 @@ def main():
         if not args.commit or not details:
             return
         backup_path = Path(cfg["paths"]["backups"]) / "official_detail" / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + ".sqlite3")
-        backup = verified_backup(db_path, backup_path)
+        staging = staging_from_config(cfg, db_path)
+        backup = managed_recovery_receipt(cfg, db_path)
+        if backup is None:
+            backup = verified_backup(db_path, backup_path)
         (args.output / "backup.json").write_text(json.dumps(backup, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps({"phase": "BACKUP_RESTORE_VERIFIED"}), flush=True)
         # Revalidate the head and source bindings after the backup. A normal
         # official source update may invalidate Chinese freshness, never text.
         if repo.latest_commit_info()["commit_id"] != head["commit_id"]:
             raise ValueError("OFFICIAL_DETAIL_BASE_CHANGED_AFTER_BACKUP")
-        result = apply_detail_corrections(db_path, parent_run_id=head["run_id"], details_by_sku=details, mode="APPLY")
+        result = apply_detail_corrections(db_path, parent_run_id=head["run_id"], details_by_sku=details, mode="APPLY", staging=staging)
         (args.output / "apply_report.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps({"phase": "DETAIL_APPLIED", **result}), flush=True)
         sync = regenerate_compatibility_exports(cfg, result["commit_id"])

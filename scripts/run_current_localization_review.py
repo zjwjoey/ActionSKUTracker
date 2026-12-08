@@ -19,6 +19,8 @@ from action_tracker.localization.contracts import SourceFacts, SemanticFact
 from action_tracker.localization.delegated_approval import CURRENT_ACTOR, CURRENT_VERSION
 from action_tracker.localization.hashes import value_hash
 from action_tracker.localization.history_audit import verified_backup
+from action_tracker.operations.batch_staging import managed_recovery_receipt, staging_from_config
+from action_tracker.operations.storage_foundation import sha256_file
 from action_tracker.localization.product_family import context_for_field
 from action_tracker.localization.qa import guard_translation
 from action_tracker.localization.runtime_builder import build_translation_runtime
@@ -123,13 +125,17 @@ def main():
             return
         backup_path = Path(cfg["paths"]["backups"]) / "current_localization" / (args.batch_id + ".sqlite3")
         backup_report = args.output / "backup.json"
-        if not backup_report.exists():
+        staging = staging_from_config(cfg, runtime.db_path)
+        shared_backup = managed_recovery_receipt(cfg, runtime.db_path)
+        if shared_backup is not None:
+            backup_report.write_text(json.dumps(shared_backup, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif not backup_report.exists():
             if args.verified_backup_report:
                 backup = json.loads(args.verified_backup_report.read_text(encoding="utf-8"))
                 restored = Path(backup["restore"])
                 if (not backup.get("logical_parity") or backup.get("integrity") != "ok"
                         or backup.get("foreign_key_violations")
-                        or hashlib.sha256(Path(backup["backup"]).read_bytes()).hexdigest() != backup["sha256"]
+                        or sha256_file(Path(backup["backup"])) != backup["sha256"]
                         or ProductionRepository(restored).current_head() != repo.current_head()):
                     raise ValueError("RECOVERY_BACKUP_NOT_VALID_FOR_CURRENT_HEAD")
                 backup = {**backup, "reused_for_recovery": True}
@@ -175,7 +181,8 @@ def main():
         if staged["stale_source_rows"]:
             raise ValueError("CURRENT_STAGED_SOURCE_CHANGED")
         applied = apply_approved_localization_patches(runtime.db_path, patch_ids=staged["patch_ids"],
-            expected_base_commit_id=head, actor="service:current-localization-apply", run_id=args.batch_id, delegated_approval=grant)
+            expected_base_commit_id=head, actor="service:current-localization-apply", run_id=args.batch_id, delegated_approval=grant,
+            staging=staging)
         sync = regenerate_compatibility_exports(cfg, repo.current_head())
         blocked = [row for row in outcomes if row["status"] != "ALREADY_READY"]
         report = {"reviewed_fields": len(prepared), "blocked": blocked,
