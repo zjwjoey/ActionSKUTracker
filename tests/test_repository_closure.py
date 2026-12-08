@@ -20,6 +20,18 @@ def catalog_fixture(tmp_path):
     return cfg
 
 
+def _template1_history_fixture(cfg, tmp_path):
+    from test_template1 import _write_seed
+
+    seed = tmp_path / 'seed.xlsx'
+    _write_seed(seed)
+    cfg['history_sources_path'] = tmp_path / 'history.yaml'
+    cfg['history_sources_path'].write_text(
+        f"seed:\n  path: '{seed.as_posix()}'\n  sheet: ACTION商品上下架明细\n  sku_header: 编号\n"
+        "  presence_capability: true\n  absence_capability: true\n  observation_complete: true\n"
+        "  evidence_level: A\nsources: []\n", encoding='utf-8')
+
+
 @pytest.mark.parametrize('language', ['es', 'zh'])
 def test_preview_preserves_formal_and_unmarked_bundles(tmp_path, language):
     cfg = catalog_fixture(tmp_path)
@@ -48,6 +60,7 @@ def test_preview_refuses_unknown_existing_artifact_in_preview_directory(tmp_path
 
 def test_template1_research_release_requires_full_sqlite_contract(tmp_path):
     cfg = catalog_fixture(tmp_path)
+    _template1_history_fixture(cfg, tmp_path)
     with pytest.raises(ExportValidationError, match='PRODUCTION_RELEASE_REQUIRES_SQLITE_CURRENT'):
         export_template1(cfg, export_date='2026-08-24', research_release=True)
 
@@ -366,12 +379,8 @@ def test_formal_catalog_passes_real_complete_gate_then_preview_preserves_it(tmp_
 
 
 def test_template1_formal_runs_the_same_complete_gate(tmp_path):
-    from test_template1 import _write_seed
     cfg = approved_export_fixture(tmp_path)
-    seed = tmp_path / 'seed.xlsx'
-    _write_seed(seed)
-    cfg['history_sources_path'] = tmp_path / 'history.yaml'
-    cfg['history_sources_path'].write_text(f"seed:\n  path: '{seed.as_posix()}'\n  sheet: ACTION商品上下架明细\n  sku_header: 编号\n  presence_capability: true\n  absence_capability: true\n  observation_complete: true\n  evidence_level: A\nsources: []\n", encoding='utf-8')
+    _template1_history_fixture(cfg, tmp_path)
     result = export_template1(cfg, export_date='2026-08-30', research_release=True)
     manifest = json.loads(Path(result['manifest']).read_text(encoding='utf-8'))
     assert manifest['release_mode'] == 'production_release'
@@ -381,6 +390,7 @@ def test_template1_formal_runs_the_same_complete_gate(tmp_path):
 def test_template1_repair_pass_cannot_bypass_master_quality(tmp_path):
     from action_tracker.database.connection import connect
     cfg = approved_export_fixture(tmp_path)
+    _template1_history_fixture(cfg, tmp_path)
     with connect(cfg['storage']['db_path']) as db:
         db.execute('UPDATE products SET original_price=2 WHERE official_sku=?', ('1001',))
     with pytest.raises(ExportValidationError, match='RESEARCH_RELEASE_GATE_FAILED:MASTER_QUALITY_BLOCKED'):

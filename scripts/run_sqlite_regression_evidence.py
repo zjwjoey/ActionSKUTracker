@@ -45,7 +45,7 @@ class Evidence:
     def pytest_collectreport(self, report):
         if report.failed:
             self.summary["errors"].append({"test": report.nodeid, "phase": "collection",
-                                           "detail": report.longreprtext})
+                                           "detail": report.longreprtext, "captured": list(report.sections)})
             self.publish()
 
     def pytest_runtest_logreport(self, report):
@@ -56,7 +56,7 @@ class Evidence:
         if report.failed:
             key = "failures" if report.when == "call" else "errors"
             self.summary[key].append({"test": report.nodeid, "phase": report.when,
-                                      "detail": report.longreprtext})
+                                      "detail": report.longreprtext, "captured": list(report.sections)})
             self.publish()
         elif report.when == "teardown" and (self.summary["passed"] + self.summary["skipped"]) % 25 == 0:
             self.publish()
@@ -91,7 +91,10 @@ def main() -> int:
     evidence.publish()
     import sys
 
-    sys.path.insert(0, str(worktree / "src"))
+    source = str(worktree / "src")
+    sys.path.insert(0, source)
+    # Child interpreters need the same pinned sources as the pytest parent.
+    os.environ["PYTHONPATH"] = source
     os.environ["CI"] = "true"
     os.chdir(worktree)
     result = pytest.main(["-q", "--basetemp", str(scratch), *names], plugins=[evidence])
