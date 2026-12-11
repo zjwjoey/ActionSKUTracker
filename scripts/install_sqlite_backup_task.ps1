@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$PythonPath,
     [Parameter(Mandatory)][string]$CodeRoot,
     [Parameter(Mandatory)][string]$Config,
+    [Parameter(Mandatory)][string]$ProjectRoot,
     [Parameter(Mandatory)][string]$User,
     [ValidatePattern('^(?:[01]\d|2[0-3]):[0-5]\d$')][string]$LocalTime = '23:30',
     [switch]$Install
@@ -12,9 +13,11 @@ $name = 'ActionSKUTracker SQLite Backup V1'
 $release = (Resolve-Path -LiteralPath $CodeRoot).Path
 $python = (Resolve-Path -LiteralPath $PythonPath).Path
 $settings = (Resolve-Path -LiteralPath $Config).Path
+$dataRoot = (Resolve-Path -LiteralPath $ProjectRoot).Path
+if (-not (Test-Path -LiteralPath $dataRoot -PathType Container)) { throw 'SQLITE_BACKUP_PROJECT_ROOT_INVALID' }
 $runner = (Resolve-Path -LiteralPath (Join-Path $release 'scripts/run_sqlite_backup_job.ps1')).Path
 $ps = (Get-Command 'powershell.exe' -CommandType Application | Select-Object -First 1).Source
-$arguments = '-NoProfile -NonInteractive -File "{0}" -PythonPath "{1}" -CodeRoot "{2}" -Config "{3}"' -f $runner, $python, $release, $settings
+$arguments = '-NoProfile -NonInteractive -File "{0}" -PythonPath "{1}" -CodeRoot "{2}" -Config "{3}" -ProjectRoot "{4}"' -f $runner, $python, $release, $settings, $dataRoot
 if (-not $Install) {
     [pscustomobject]@{ Status = 'PREVIEW'; TaskName = $name; Program = $ps; Arguments = $arguments;
                       DailyLocalTime = $LocalTime; User = $User; StartWhenAvailable = $true;

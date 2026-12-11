@@ -271,3 +271,4 @@ tests/test_repair75_precision.py
 tests/test_sqlite_backup_manager.py
 tests/test_inventory_historical_action_backups.py
 tests/test_recovery_projections.py
+tests/test_sqlite_backup_job_binding.py
