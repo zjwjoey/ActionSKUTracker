@@ -202,7 +202,7 @@ class ProductionWriter:
                     batch = self.staging.stage(
                         batch_id=bundle.run_id, source_type="COMMIT_BUNDLE",
                         base_commit_id=bundle.base_commit_id or "",
-                        payload={"bundle": asdict(bundle)},
+                        payload={"bundle": asdict(bundle), "recovery_format": 2},
                         qa_evidence={"qa_state": bundle.qa_state, "run_report": bundle.run_record,
                                      "collection_metrics": [dict(row) for row in db.execute(
                                          "SELECT * FROM collection_quality_metrics WHERE run_id=? "
@@ -601,6 +601,9 @@ class ProductionWriter:
 
     @staticmethod
     def _upsert_products(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], commit_id: str, now: str) -> None:
+        # Use the staged batch timestamp instead of SQLite wall-clock time.
+        # The latter changes on restore/replay and corrupts exact fingerprints.
+        created_at = datetime.fromisoformat(now).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
         for r in rows:
             sku = str(r.get("official_sku") or r.get("sku") or "").strip()
             if not sku:
@@ -635,8 +638,8 @@ class ProductionWriter:
             db.execute(
                 """INSERT INTO products(canonical_id,official_sku,name_es,name_zh,current_price,original_price,unit_price_raw,raw_badges,
                 action_new_badge,promotion_active,sustainable_badge,status,consecutive_missing,product_url,image_url,first_seen_at,
-                last_seen_at,last_checked_at,source_hash,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                last_seen_at,last_checked_at,source_hash,updated_at,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(official_sku) DO UPDATE SET canonical_id=excluded.canonical_id,name_es=excluded.name_es,name_zh=excluded.name_zh,
                 current_price=excluded.current_price,original_price=excluded.original_price,unit_price_raw=excluded.unit_price_raw,
                 raw_badges=excluded.raw_badges,action_new_badge=excluded.action_new_badge,promotion_active=excluded.promotion_active,
@@ -647,7 +650,7 @@ class ProductionWriter:
                  r.get("raw_badges", r.get("raw_tags")), int(_to_bool(r.get("action_new_badge", r.get("is_new_badge", False)))),
                  int(_to_bool(r.get("promotion_active", r.get("promotion", False)))), int(_to_bool(r.get("sustainable_badge", r.get("sustainable", False)))),
                  r.get("status", "ACTIVE"), int(r.get("consecutive_missing", 0) or 0), r.get("product_url"), r.get("image_url"),
-                 r.get("first_seen_at", r.get("first_seen")), r.get("last_seen_at", r.get("last_seen")), r.get("last_checked_at", now), r.get("source_hash"), now),
+                 r.get("first_seen_at", r.get("first_seen")), r.get("last_seen_at", r.get("last_seen")), r.get("last_checked_at", now), r.get("source_hash"), now, created_at),
             )
 
     @staticmethod

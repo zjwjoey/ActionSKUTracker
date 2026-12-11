@@ -273,3 +273,4 @@ tests/test_inventory_historical_action_backups.py
 tests/test_recovery_projections.py
 tests/test_sqlite_backup_job_binding.py
 tests/test_projection_companion.py
+tests/test_replay_product_created_at.py

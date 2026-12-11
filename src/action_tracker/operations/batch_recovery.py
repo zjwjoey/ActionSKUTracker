@@ -130,6 +130,12 @@ class BatchRecovery:
         source_type = receipt["source_type"]
         base = receipt["base_commit_id"]
         if source_type == "COMMIT_BUNDLE":
+            # Earlier payloads did not record deterministic products.created_at.
+            # Returning REPLAY_VERIFIED for them can silently alter metadata.
+            # They require separately authenticated recovery evidence and a
+            # controlled manual reconciliation, not an assumed timestamp.
+            if payload.get("recovery_format") != 2:
+                raise StorageError("RECOVERY_LEGACY_BUNDLE_REQUIRES_EVIDENCE_REVIEW")
             bundle = CommitBundle(**payload["bundle"])
             if bundle.requires_collection_integrity:
                 evidence = _json(directory / "qa_evidence.json")
