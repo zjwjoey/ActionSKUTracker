@@ -40,6 +40,42 @@ def test_verified_rotation_and_same_day_reuse(manager):
     assert not manager._paths(first["backup_id"])[1].exists()
 
 
+def test_companion_failure_preserves_previous_backup_and_pointer(manager):
+    first = manager.run(date(2026, 12, 8))
+    def fail(_manifest):
+        raise StorageError('PROJECTION_NOT_SYNCED_TO_BACKUP')
+    manager.companion_publisher = fail
+    with pytest.raises(StorageError, match='PROJECTION_NOT_SYNCED_TO_BACKUP'):
+        manager.run(date(2026, 12, 9))
+    assert manager._current() == [first['backup_id']]
+    assert manager.verify(first['backup_id']) == first
+    assert manager._paths(first['backup_id'])[1].exists()
+    manager.reconcile()
+    assert manager._current() == [first['backup_id']]
+
+
+def test_same_day_reuse_requires_companion(manager):
+    manager.run(date(2026, 12, 8))
+    def fail(_manifest):
+        raise StorageError('PROJECTION_COMPANION_MISSING')
+    manager.companion_publisher = fail
+    with pytest.raises(StorageError, match='PROJECTION_COMPANION_MISSING'):
+        manager.run(date(2026, 12, 8))
+
+
+def test_formal_write_receipt_rejects_missing_projection_companion(manager, tmp_path):
+    from action_tracker.operations.batch_staging import managed_recovery_receipt
+    manager.run(date.today())
+    cfg = {'sqlite_backup_v1': {'enabled': True, 'archive_root': str(manager.root),
+                               'source_db': str(manager.source), 'preserve_projection_materials': True},
+           'paths': {'master': tmp_path/'master.xlsx', 'state': tmp_path/'state'}}
+    with pytest.raises(StorageError, match='PROJECTION_COMPANION_MISSING'):
+        managed_recovery_receipt(cfg, manager.source)
+    cfg['sqlite_backup_v1']['preserve_projection_materials'] = 'true'
+    with pytest.raises(StorageError, match='PROJECTION_POLICY_INVALID'):
+        managed_recovery_receipt(cfg, manager.source)
+
+
 def test_snapshot_commit_is_read_from_the_copy(manager, monkeypatch):
     copy = backup_manager.copy_database_pages
 

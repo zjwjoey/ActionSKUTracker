@@ -104,7 +104,8 @@ class BackupVerifier:
 
 class BackupManager:
     def __init__(self, source: Path, root: Path, *, keep: int = 1,
-                 max_seconds: float = 900, reserve_bytes: int = 64 * 1024**2):
+                 max_seconds: float = 900, reserve_bytes: int = 64 * 1024**2,
+                 companion_publisher=None):
         if keep not in (1, 2) or max_seconds <= 0 or reserve_bytes < 0:
             raise ValueError("Invalid backup limits")
         self.source = Path(source).resolve()
@@ -115,6 +116,7 @@ class BackupManager:
         self.max_seconds = max_seconds
         self.reserve_bytes = reserve_bytes
         self.verifier = BackupVerifier()
+        self.companion_publisher = companion_publisher
         self.current_path = self.root / "manifests" / "current.json"
         self.pending_path = self.root / "manifests" / "pending.json"
 
@@ -220,6 +222,8 @@ class BackupManager:
                 if current["business_date"] == day and force_reason is None:
                     if current["schema_hash"] != identity["schema_hash"]:
                         raise StorageError("BACKUP_SCHEMA_CHANGE_REQUIRES_EXPLICIT_RUN")
+                    if self.companion_publisher is not None:
+                        self.companion_publisher(current)
                     return {**current, "reused": True}
             return self._create(day, ids, force_reason)
 
@@ -265,6 +269,8 @@ class BackupManager:
         _sync_directory(backup.parent)
         _publish_json(manifest_path, manifest)
         self.verify(backup_id)
+        if self.companion_publisher is not None:
+            self.companion_publisher(manifest)
         retained = [backup_id, *ids][:self.keep]
         _publish_json(self.current_path, {"format": FORMAT, "backup_id": backup_id,
                                           "retained": retained})

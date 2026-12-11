@@ -68,6 +68,7 @@ storage:
 # Unified local SQLite backup is enabled only after activation and rehearsal.
 sqlite_backup_v1:
   enabled: false
+  preserve_projection_materials: false
   archive_root: null
   source_db: null
   restore_root: null

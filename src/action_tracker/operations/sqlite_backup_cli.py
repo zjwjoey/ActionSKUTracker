@@ -53,9 +53,22 @@ def run_command(args) -> dict:
     if staging is None:
         raise StorageError("STORAGE_V1_NOT_ENABLED")
     policy = cfg["sqlite_backup_v1"]
+    companion = None
+    if type(policy.get("preserve_projection_materials", False)) is not bool:
+        raise StorageError("PROJECTION_POLICY_INVALID")
+    if policy.get("preserve_projection_materials") is True:
+        from .projection_companion import ProjectionCompanion
+        paths = cfg.get("paths", {})
+        if not all(paths.get(key) for key in ("master", "state")):
+            raise StorageError("PROJECTION_PATHS_REQUIRED")
+        state = Path(paths["state"])
+        companion = ProjectionCompanion(db_path, staging.root.parent,
+            {"master": Path(paths["master"]), "known": state / "known_skus.csv",
+             "offline": state / "offline_skus.csv"})
     manager = BackupManager(db_path, staging.root.parent, keep=policy.get("keep_latest", 1),
                             max_seconds=policy.get("max_copy_seconds", 900),
-                            reserve_bytes=policy.get("reserve_bytes", 64 * 1024**2))
+                            reserve_bytes=policy.get("reserve_bytes", 64 * 1024**2),
+                            companion_publisher=companion)
     command = args.backup_action
     backup_status = BackupRunStatus(cfg.get("paths", {}).get("state"))
     if command in {"migrate-preview", "initialize-ledger"}:
@@ -91,10 +104,26 @@ def run_command(args) -> dict:
             )
         if command == "recovery-plan":
             return BatchRecovery(restore, staging).plan(backup_id=args.backup_id)
+        companion_manifest = None
+        if companion is not None and command in {"restore-preview", "restore", "restore-replay"}:
+            retained = manager._current()
+            selected = args.backup_id or (retained[0] if retained else None)
+            if selected not in retained:
+                raise StorageError("BACKUP_NOT_RETAINED")
+            companion_manifest = companion.verify(manager.verify(selected))
         if command == "restore-replay":
-            return BatchRecovery(restore, staging).restore_and_replay(args.name, backup_id=args.backup_id)
+            result = BatchRecovery(restore, staging).restore_and_replay(
+                args.name, backup_id=selected if companion_manifest is not None else args.backup_id)
+            if companion_manifest is not None:
+                result["projection_companion"] = companion_manifest
+                result["projection_companion_scope"] = "BASELINE_ONLY_REVIEW_AFTER_REPLAY"
+            return result
         operation = restore.preview if command == "restore-preview" else restore.restore
-        return operation(args.name, backup_id=args.backup_id)
+        result = operation(args.name, backup_id=selected if companion_manifest is not None else args.backup_id)
+        if companion_manifest is not None:
+            result["projection_companion"] = companion_manifest
+            result["projection_companion_scope"] = "MATCHING_BACKUP_BASELINE"
+        return result
     if command == "cleanup-preview":
         receipt = BatchCoverageManager(manager, staging).verify_retained(args.batch_id)
         return {**receipt, "cleanup_authorized": False, "publication": "PREVIEW_ONLY",
@@ -118,7 +147,14 @@ def run_command(args) -> dict:
             selected = args.backup_id or (ids[0] if ids else None)
             if selected not in ids:
                 raise StorageError("BACKUP_NOT_RETAINED")
-            return _summary(manager.verify(selected))
+            receipt = manager.verify(selected)
+            summary = _summary(receipt)
+            if companion is not None:
+                companion.verify(receipt)
+                summary["projection_companion"] = "VERIFIED"
+            return summary
+        if companion is not None and ids:
+            companion.verify(manager.verify(ids[0]))
         return {"status": "PENDING_RECONCILE" if manager.pending_path.exists() else "IDLE",
                 "current": _summary(_json(manager._paths(ids[0])[2])) if ids else None,
                 "archive_free_bytes": shutil.disk_usage(manager.root).free,

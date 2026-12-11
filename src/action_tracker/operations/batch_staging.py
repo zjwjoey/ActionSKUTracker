@@ -54,12 +54,23 @@ def managed_recovery_receipt(config: Mapping, database: Path) -> dict | None:
     staging = staging_from_config(config, database)
     if staging is None:
         return None
+    if type(config["sqlite_backup_v1"].get("preserve_projection_materials", False)) is not bool:
+        raise StorageError("PROJECTION_POLICY_INVALID")
     manager = BackupManager(database, staging.root.parent)
     with _exclusive_lock(manager.root / "locks" / "backup.lock"):
         ids = manager._current()
         if not ids:
             raise StorageError("STORAGE_NO_CURRENT_BACKUP")
         receipt = manager.verify(ids[0])
+        if config["sqlite_backup_v1"].get("preserve_projection_materials") is True:
+            from .projection_companion import ProjectionCompanion
+            paths = config.get("paths", {})
+            if not all(paths.get(key) for key in ("master", "state")):
+                raise StorageError("PROJECTION_PATHS_REQUIRED")
+            state = Path(paths["state"])
+            ProjectionCompanion(database, staging.root.parent,
+                {"master": Path(paths["master"]), "known": state / "known_skus.csv",
+                 "offline": state / "offline_skus.csv"}).verify(receipt)
         with read_database(database) as primary:
             identity = manager.verifier.identity(primary)
         if (identity["database_id"], identity["schema_hash"]) != (
