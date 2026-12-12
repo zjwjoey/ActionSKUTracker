@@ -24,6 +24,12 @@
 
 Profile 是 base settings partial overlay，经 deep merge/Phase 1 validator；记录 base/profile/effective hash，密钥仅 SET/NOT_SET。Phase 1 关闭 auto approval、auto export、knowledge/localization Apply、Spanish fallback。Qwen 仅处理该来源 run 的新增/变化字段。
 
+### V1 精确恢复模式（开发候选）
+
+生产翻译沿用上面的 data-update-v2 入口。启用 `sqlite_backup_v1.exact_daily_replay` 后，入口要求已有统一备份，每批按已提交日更和已验证来源登记凭证领取，出错时用同一 run ID 恢复。Qwen 调用先记录请求意图，再保存结果和 QA 证据。请求结果未知时任务停止，待核对请求凭证。
+
+此模式的 translation-worker 保留 dry-run 查询能力。批次续跑通过 data-update-v2 恢复同一个 run ID。
+
 ## Phase 2 / 3
 
 QA 和 Owner 来源绑定审批后生成 immutable patch，以当前 base Apply。production-apply 是后续独立授权，不是 Phase 1 替代参数，不自动打开审批权限。

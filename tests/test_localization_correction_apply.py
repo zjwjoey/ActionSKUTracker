@@ -206,13 +206,8 @@ def test_twenty_business_tasks_share_daily_backup_and_replay_in_order(tmp_path):
                       source_manifest={"source": "different"})
 
     recovery = BatchRecovery(BackupRestoreManager(manager, tmp_path / "isolated"), staging)
-    result = recovery.restore_and_replay("twenty-batches.sqlite3")
-    assert result["latest_commit_id"] == head
-    assert len(result["applied_batches"]) == 20
-    assert result["commit_sequence"] == 20
-    with connect(Path(result["target"])) as db:
-        assert db.execute("SELECT spec FROM product_localizations WHERE language='es'").fetchone()[0] == "23 cm"
-        assert db.execute("SELECT name FROM product_localizations WHERE language='zh'").fetchone()[0] == "name 4"
+    with pytest.raises(StorageError, match="RECOVERY_DAILY_REGISTRY_EVIDENCE_INCOMPLETE"):
+        recovery.restore_and_replay("twenty-batches.sqlite3")
     current = manager.run(date(2026, 12, 9))
     assert set(current["covered_batches"]) == {batch.batch_id for batch in batches}
     assert len(list((manager.root / "backups").glob("*.sqlite3"))) == 1

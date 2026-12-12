@@ -36,9 +36,11 @@ _APPLIERS = {
 
 
 class BatchRecovery:
-    def __init__(self, restore: BackupRestoreManager, staging: BatchStagingManager):
+    def __init__(self, restore: BackupRestoreManager, staging: BatchStagingManager, *,
+                 experimental_daily_replay: bool = False):
         self.restore = restore
         self.staging = staging
+        self.experimental_daily_replay = experimental_daily_replay
 
     def plan(self, *, backup_id: str | None = None) -> dict:
         manager = self.restore.manager
@@ -71,10 +73,14 @@ class BatchRecovery:
                     if grant:
                         validate_delegation(grant, grant.get("actor"))
                 confirmed.append(receipt)
+            from .registry_approval_batch import plan_approval_tasks
+            approval_staging = BatchStagingManager(self.staging.root.parent / 'registry_tasks')
+            approval_plan = plan_approval_tasks(db, approval_staging)
 
         sequence = snapshot["commit_sequence"]
         head = snapshot["latest_commit_id"]
         ready = []
+        blockers = []
         for receipt in sorted(confirmed, key=lambda r: r["commit_sequence"]):
             if receipt["commit_sequence"] != sequence + 1 or receipt["base_commit_id"] != head:
                 raise StorageError("RECOVERY_COMMIT_CHAIN_GAP_OR_FORK")
@@ -82,23 +88,86 @@ class BatchRecovery:
                 raise StorageError("RECOVERY_SCHEMA_MIGRATION_REQUIRED")
             if receipt["source_type"] not in {*_APPLIERS, "COMMIT_BUNDLE"}:
                 raise StorageError("RECOVERY_SOURCE_TYPE_UNKNOWN")
+            if receipt["source_type"] == "COMMIT_BUNDLE":
+                payload = _json(self.staging.read(receipt["batch_id"]).directory / "payload.json")
+                version = payload.get("recovery_format")
+                reason = ("RECOVERY_DAILY_EXPORT_EVIDENCE_INCOMPLETE" if version in (4, 5) else
+                          "RECOVERY_DAILY_REGISTRY_BASE_UNPROVEN" if version == 3 else
+                          "RECOVERY_DAILY_REGISTRY_EVIDENCE_INCOMPLETE" if version == 2 else
+                          "RECOVERY_LEGACY_BUNDLE_REQUIRES_EVIDENCE_REVIEW")
+                if version in (4, 5) and self.experimental_daily_replay:
+                    from .projection_batch_evidence import ProjectionBatchEvidence
+                    try:
+                        ProjectionBatchEvidence(self.staging.root.parent / "projection_batches").verify(
+                            self.staging.read(receipt["batch_id"]))
+                    except (OSError, StorageError):
+                        blockers.append({"batch_id": receipt["batch_id"], "reason": reason})
+                else:
+                    blockers.append({"batch_id": receipt["batch_id"], "reason": reason})
+            if receipt["source_type"] == "DETAIL_CORRECTION":
+                payload = _json(self.staging.read(receipt["batch_id"]).directory / "payload.json")
+                if payload.get("recovery_format") != 2:
+                    blockers.append({"batch_id": receipt["batch_id"], "reason": "RECOVERY_LEGACY_DETAIL_REQUIRES_EVIDENCE_REVIEW"})
+            if self.experimental_daily_replay and receipt["source_type"] in {"DETAIL_CORRECTION", "LOCALIZATION_PATCH_APPLY"}:
+                from .projection_batch_evidence import ProjectionBatchEvidence
+                try:
+                    ProjectionBatchEvidence(self.staging.root.parent / "projection_batches").verify(
+                        self.staging.read(receipt["batch_id"]))
+                except (OSError, StorageError):
+                    blockers.append({"batch_id": receipt["batch_id"], "reason": "RECOVERY_BATCH_PROJECTION_EVIDENCE_INCOMPLETE"})
             ready.append(receipt)
             sequence, head = receipt["commit_sequence"], receipt["commit_id"]
-        return {"status": "REVIEW_REQUIRED" if unresolved else "READY",
+        if self.experimental_daily_replay and any(r["source_type"] not in {
+                "COMMIT_BUNDLE", "DETAIL_CORRECTION", "LOCALIZATION_PATCH_APPLY"} for r in ready):
+            blockers.append({"batch_id": "mixed", "reason": "RECOVERY_MIXED_BATCH_PROJECTIONS_UNVERIFIED"})
+        if approval_plan['unconfirmed']:
+            blockers.append({'batch_id':'approval', 'reason':'RECOVERY_APPROVAL_UNCONFIRMED'})
+        if approval_plan['confirmed'] and not self.experimental_daily_replay:
+            blockers.append({'batch_id':'approval', 'reason':'RECOVERY_APPROVAL_TASKS_UNSUPPORTED'})
+        tasks = approval_plan['confirmed']
+        task_index = 0
+        position = snapshot['latest_commit_id']
+        steps = []
+        for item in ready:
+            while task_index < len(tasks) and tasks[task_index]['base_commit_id'] == position:
+                steps.append({'type':'approval', 'id':tasks[task_index]['task_id']})
+                task_index += 1
+            steps.append({'type':'business', 'id':item['batch_id']})
+            position = item['commit_id']
+        while task_index < len(tasks) and tasks[task_index]['base_commit_id'] == position:
+            steps.append({'type':'approval', 'id':tasks[task_index]['task_id']})
+            task_index += 1
+        if task_index != len(tasks):
+            blockers.append({'batch_id':'approval', 'reason':'RECOVERY_APPROVAL_HEAD_SEQUENCE_MISMATCH'})
+        return {"status": "REVIEW_REQUIRED" if unresolved or blockers else "READY",
                 "backup_id": snapshot["backup_id"], "baseline_commit": snapshot["latest_commit_id"],
-                "expected_commit": head, "confirmed": ready, "unconfirmed": unresolved}
+                "expected_commit": head, "confirmed": ready, "unconfirmed": unresolved,
+                "replay_blockers": blockers, "approval_plan":approval_plan, "ordered_steps":steps}
 
     def restore_and_replay(self, name: str, *, backup_id: str | None = None) -> dict:
         plan = self.plan(backup_id=backup_id)
         if plan["unconfirmed"]:
             raise StorageError("RECOVERY_UNCONFIRMED_BATCHES")
+        if plan["replay_blockers"]:
+            raise StorageError(plan["replay_blockers"][0]["reason"])
         baseline = self.restore.restore(name, backup_id=plan["backup_id"])
         target = Path(baseline["target"])
         applied = []
+        approvals = []
+        projections = None
+        receipts = {r['batch_id']:r for r in plan['confirmed']}
         with tempfile.TemporaryDirectory(prefix=".rb-", dir=target.parent) as stage:
             local = BatchStagingManager(Path(stage))
-            for receipt in plan["confirmed"]:
-                batch_id = receipt["batch_id"]
+            for step in plan['ordered_steps']:
+                batch_id = step['id']
+                if step['type'] == 'approval':
+                    from .registry_approval_batch import restore_approval_task
+                    approval_staging = BatchStagingManager(self.staging.root.parent / 'registry_tasks')
+                    restore_approval_task(target, approval_staging, batch_id,
+                                          primary=self.restore.manager.source, restore_root=target.parent)
+                    approvals.append(batch_id)
+                    continue
+                receipt = receipts[batch_id]
                 original = self.staging.read(batch_id)
                 if original.read_receipt() != receipt:
                     raise StorageError("RECOVERY_RECEIPT_CHANGED")
@@ -115,14 +184,18 @@ class BatchRecovery:
                 self._replay_batch(target, local, directory, receipt)
                 if local.read(batch_id).read_receipt() != receipt:
                     raise StorageError("RECOVERY_REPLAY_RECEIPT_MISMATCH")
+                if self.experimental_daily_replay:
+                    from .projection_batch_evidence import ProjectionBatchEvidence
+                    projections = ProjectionBatchEvidence(self.staging.root.parent / "projection_batches").restore_isolated(
+                        original, target=target, primary=self.restore.manager.source, restore_root=target.parent)
                 applied.append(batch_id)
         verified = self.restore.manager.verifier.inspect(target, immutable=False)
         if verified["latest_commit_id"] != plan["expected_commit"]:
             raise StorageError("RECOVERY_REPLAY_HEAD_MISMATCH")
         return {**baseline, "status": "REPLAY_VERIFIED", "latest_commit_id": verified["latest_commit_id"],
-                "commit_sequence": verified["commit_sequence"], "applied_batches": applied,
+                "commit_sequence": verified["commit_sequence"], "applied_batches": applied, "approval_tasks":approvals,
                 "critical_fingerprints": critical_fingerprints(target, immutable=False),
-                "projections": rebuild_recovery_projections(target, verified["latest_commit_id"])}
+                "projections": projections or rebuild_recovery_projections(target, verified["latest_commit_id"])}
 
     @staticmethod
     def _replay_batch(target: Path, local: BatchStagingManager, directory: Path, receipt: dict) -> None:
@@ -134,13 +207,39 @@ class BatchRecovery:
             # Returning REPLAY_VERIFIED for them can silently alter metadata.
             # They require separately authenticated recovery evidence and a
             # controlled manual reconciliation, not an assumed timestamp.
-            if payload.get("recovery_format") != 2:
+            if payload.get("recovery_format") not in (2, 3, 4, 5):
                 raise StorageError("RECOVERY_LEGACY_BUNDLE_REQUIRES_EVIDENCE_REVIEW")
+            # Daily localization registry changes are currently committed
+            # separately from this bundle. Replaying only the fact bundle
+            # can silently lose approved revisions and queue state.
+            if payload["recovery_format"] == 2:
+                raise StorageError("RECOVERY_DAILY_REGISTRY_EVIDENCE_INCOMPLETE")
+            if payload["recovery_format"] == 3:
+                raise StorageError("RECOVERY_DAILY_REGISTRY_BASE_UNPROVEN")
+            replay_delta = None
+            if payload["recovery_format"] == 5:
+                from .registry_delta import apply_registry_delta
+                descriptor = payload.get('registry_delta')
+                if not isinstance(descriptor, dict) or set(descriptor) != {
+                        'sha256', 'size_bytes', 'changed_rows', 'base_backup_id', 'base_backup_sha256'}:
+                    raise StorageError('RECOVERY_REGISTRY_DELTA_DESCRIPTOR_INVALID')
+                delta_path = directory / attachment_filename(descriptor['sha256'])
+                if not delta_path.is_file() or delta_path.stat().st_size != descriptor['size_bytes']:
+                    raise StorageError('RECOVERY_REGISTRY_DELTA_MISSING')
+                with connect(target) as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    apply_registry_delta(db, delta_path, expected_sha256=descriptor['sha256'])
+                replay_delta = {'descriptor': descriptor, 'path': delta_path}
+            from .registry_state_fingerprint import registry_state_fingerprint
+            with read_database(target) as source:
+                if registry_state_fingerprint(source) != payload.get("registry_prestate"):
+                    raise StorageError("RECOVERY_REGISTRY_PRESTATE_MISMATCH")
             bundle = CommitBundle(**payload["bundle"])
             if bundle.requires_collection_integrity:
                 evidence = _json(directory / "qa_evidence.json")
                 _restore_metrics(target, bundle.run_id, evidence.get("collection_metrics"))
-            resulting = ProductionWriter(target, role="PRIMARY", staging=local).commit(bundle)
+            resulting = ProductionWriter(target, role="PRIMARY", staging=local,
+                                         atomic_registry=True, replay_registry_delta=replay_delta).commit(bundle)
         elif source_type == "LOCALIZATION_REGRESSION_REPAIR":
             evidence = _json(directory / "source_manifest.json")["files"]
             if set(evidence) != {"products_normalized.csv", "run_report.json", "qa_report.json"}:
@@ -155,6 +254,8 @@ class BatchRecovery:
                     expected_head=base, staging=local, **payload,
                 )["commit_id"]
         else:
+            if source_type == "DETAIL_CORRECTION" and payload.pop("recovery_format", None) != 2:
+                raise StorageError("RECOVERY_LEGACY_DETAIL_REQUIRES_EVIDENCE_REVIEW")
             if source_type == "LOCALIZATION_PATCH_APPLY":
                 evidence = _json(directory / "qa_evidence.json")
                 _restore_patch_inputs(target, payload["patch_ids"], evidence.get("approved_patches"))

@@ -33,6 +33,16 @@ FIELDS = dict(zip(("name", "cat1", "cat2", "spec", "description", "details"),
 ZH = dict(zip(FIELDS, ("name_zh", "cat1_zh", "cat2_zh", "spec_zh", "desc_zh", "details_zh")))
 
 
+def prior_grant_revisions(prepared, scope, grant, evidence_hash):
+    """Resume only the exact reviewed and authorized input; never create revisions here."""
+    expected = {(r['sku'],r['field'],r['source_hash'],value_hash(r['target']),evidence_hash) for r,_ in prepared}
+    found = {(r['sku'],r['field'],r['source_hash'],r['target_hash'],r['evidence_sha256']) for r in grant['reviews'].values()}
+    if (not expected or expected != found or len(expected) != len(prepared) or len(found) != len(grant['reviews']) or
+        any(grant.get(key) != scope[key] for key in ('authorization_ref','authorization_text','collection_run_id','business_date','current_skus'))):
+        raise ValueError('CURRENT_GRANT_CHANGED_REQUIRES_NEW_BATCH')
+    return list(grant['reviews'])
+
+
 def field_already_ready(record, field, target, *, reviewed_facts=()):
     if reviewed_facts:
         from action_tracker.localization.qa import approved_name_review_facts
@@ -142,39 +152,61 @@ def main():
             else:
                 backup = verified_backup(runtime.db_path, backup_path)
             backup_report.write_text(json.dumps(backup, ensure_ascii=False, indent=2), encoding="utf-8")
-        grant_reviews, ready = {}, []
-        for review, qa in prepared:
-            sku, field, target = review["sku"], review["field"], review["target"]
-            with connect(runtime.db_path) as db:
-                old = db.execute("SELECT r.revision_id,r.target_text,r.qa_status,r.canonical_qa_status,r.review_status,r.approved_by FROM translation_units u JOIN translation_source_versions s ON s.source_version_id=u.source_version_id LEFT JOIN translation_revisions r ON r.revision_id=u.current_revision_id WHERE s.official_sku=? AND s.source_hash=? AND u.field_name IN (?,?)",
-                    (sku, review["source_hash"], field, FIELDS[field])).fetchone()
-            reusable = (old and old[1] == target and old[2] == "PASS" and old[3] in {"PASS", "NOT_REQUIRED"}
-                        and old[4] in {"PENDING", "REVIEW_REQUIRED"})
-            revision = str(old[0]) if reusable else runtime.registry.record_revision_for_sku(sku, field, target,
-                source_hash=review["source_hash"], provider="codex_semantic_review", model="CODEX",
-                parent_revision_id=str(old[0]) if old and old[0] else None,
-                repair_reason="CURRENT_SOURCE_BOUND_SEMANTIC_REVIEW", qa_status="PASS",
-                canonical_qa_status=qa["canonical_qa_status"], provenance={"review": review, "review_artifact_sha256": evidence_hash, "qa": qa})
-            grant_reviews[revision] = {"sku": sku, "field": field, "source_hash": review["source_hash"],
-                "target_hash": value_hash(target), "semantic_status": "PASS", "source_evidence_status": "VERIFIED",
-                "evidence_ref": str(args.review.resolve()), "evidence_sha256": evidence_hash}
-            ready.append(revision)
         grant_path = args.output / "owner_delegation.json"
-        grant = {"contract": CURRENT_VERSION, "actor": CURRENT_ACTOR,
-            "authorization_ref": scope["authorization_ref"], "authorization_text": scope["authorization_text"],
-            "expires_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
-            "collection_run_id": scope["collection_run_id"], "business_date": scope["business_date"],
-            "current_skus": scope["current_skus"], "reviews": grant_reviews}
-        if grant_path.exists():
-            saved = json.loads(grant_path.read_text(encoding="utf-8"))
-            if saved["reviews"] != grant_reviews:
-                raise ValueError("CURRENT_GRANT_CHANGED_REQUIRES_NEW_BATCH")
-            grant = saved
+        exact_replay = (cfg.get('sqlite_backup_v1') or {}).get('exact_daily_replay', False)
+        if type(exact_replay) is not bool:
+            raise ValueError('EXACT_DAILY_REPLAY_POLICY_INVALID')
+        approval_task_id = 'current-approval:' + args.batch_id
+        if exact_replay and staging is None:
+            raise ValueError('EXACT_DAILY_REPLAY_REQUIRES_MANAGED_REGISTRY')
+        from action_tracker.operations.batch_staging import BatchStagingManager
+        prior_task = (BatchStagingManager(staging.root.parent / 'registry_tasks')._directory(approval_task_id).exists()
+                      if exact_replay else False)
+        if prior_task:
+            if not grant_path.is_file():
+                raise ValueError('CURRENT_GRANT_REQUIRED_FOR_RESUME')
+            grant = json.loads(grant_path.read_text(encoding='utf8'))
+            ready = prior_grant_revisions(prepared, scope, grant, evidence_hash)
         else:
-            grant_path.write_text(json.dumps(grant, ensure_ascii=False, indent=2), encoding="utf-8")
-        for revision in ready:
-            runtime.registry.restore_unit_freshness_delegated(revision, actor=CURRENT_ACTOR, grant=grant)
-            runtime.registry.approve_revision_delegated(revision, actor=CURRENT_ACTOR, grant=grant)
+            grant_reviews, ready = {}, []
+            for review, qa in prepared:
+                sku, field, target = review["sku"], review["field"], review["target"]
+                with connect(runtime.db_path) as db:
+                    old = db.execute("SELECT r.revision_id,r.target_text,r.qa_status,r.canonical_qa_status,r.review_status,r.approved_by FROM translation_units u JOIN translation_source_versions s ON s.source_version_id=u.source_version_id LEFT JOIN translation_revisions r ON r.revision_id=u.current_revision_id WHERE s.official_sku=? AND s.source_hash=? AND u.field_name IN (?,?)",
+                        (sku, review["source_hash"], field, FIELDS[field])).fetchone()
+                reusable = (old and old[1] == target and old[2] == "PASS" and old[3] in {"PASS", "NOT_REQUIRED"}
+                            and old[4] in {"PENDING", "REVIEW_REQUIRED"})
+                revision = str(old[0]) if reusable else runtime.registry.record_revision_for_sku(sku, field, target,
+                    source_hash=review["source_hash"], provider="codex_semantic_review", model="CODEX",
+                    parent_revision_id=str(old[0]) if old and old[0] else None,
+                    repair_reason="CURRENT_SOURCE_BOUND_SEMANTIC_REVIEW", qa_status="PASS",
+                    canonical_qa_status=qa["canonical_qa_status"], provenance={"review": review, "review_artifact_sha256": evidence_hash, "qa": qa})
+                grant_reviews[revision] = {"sku": sku, "field": field, "source_hash": review["source_hash"],
+                    "target_hash": value_hash(target), "semantic_status": "PASS", "source_evidence_status": "VERIFIED",
+                    "evidence_ref": str(args.review.resolve()), "evidence_sha256": evidence_hash}
+                ready.append(revision)
+            grant = {"contract": CURRENT_VERSION, "actor": CURRENT_ACTOR,
+                "authorization_ref": scope["authorization_ref"], "authorization_text": scope["authorization_text"],
+                "expires_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+                "collection_run_id": scope["collection_run_id"], "business_date": scope["business_date"],
+                "current_skus": scope["current_skus"], "reviews": grant_reviews}
+            if grant_path.exists():
+                saved = json.loads(grant_path.read_text(encoding="utf-8"))
+                if saved["reviews"] != grant_reviews:
+                    raise ValueError("CURRENT_GRANT_CHANGED_REQUIRES_NEW_BATCH")
+                grant = saved
+            else:
+                grant_path.write_text(json.dumps(grant, ensure_ascii=False, indent=2), encoding="utf-8")
+        if exact_replay:
+            from action_tracker.operations.registry_approval_batch import run_configured_delegated_task
+            approval = run_configured_delegated_task(cfg, runtime.db_path, approval_task_id, ready,
+                actor=CURRENT_ACTOR, grant=grant, refresh_freshness=True)
+            if approval['status'] == 'COMMITTED_RECEIPT_PENDING':
+                raise ValueError('CURRENT_APPROVAL_COMMITTED_RECEIPT_PENDING')
+        else:
+            for revision in ready:
+                runtime.registry.restore_unit_freshness_delegated(revision, actor=CURRENT_ACTOR, grant=grant)
+                runtime.registry.approve_revision_delegated(revision, actor=CURRENT_ACTOR, grant=grant)
         head = repo.current_head()
         staged = KnowledgeStore(runtime.db_path, role="PRIMARY").stage_approved_registry_patches(
             expected_base_commit_id=head, actor=CURRENT_ACTOR, revision_ids=ready, include_noop_rebinds=True, delegated_approval=grant)

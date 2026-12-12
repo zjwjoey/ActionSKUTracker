@@ -51,10 +51,20 @@ def staging_from_config(config: Mapping, database: Path) -> BatchStagingManager 
 
 
 def managed_recovery_receipt(config: Mapping, database: Path) -> dict | None:
+    policy = config.get("sqlite_backup_v1") or {}
+    exact = policy.get("exact_daily_replay", False)
+    if type(exact) is not bool:
+        raise StorageError("EXACT_DAILY_REPLAY_POLICY_INVALID")
     staging = staging_from_config(config, database)
     if staging is None:
+        if exact:
+            raise StorageError("EXACT_DAILY_REPLAY_REQUIRES_MANAGED_BACKUP")
+        if Path(database).is_file():
+            with read_database(database) as db:
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE name='schema_metadata' AND type='table'").fetchone():
+                    require_managed_staging(db, None)
         return None
-    if type(config["sqlite_backup_v1"].get("preserve_projection_materials", False)) is not bool:
+    if type(policy.get("preserve_projection_materials", False)) is not bool:
         raise StorageError("PROJECTION_POLICY_INVALID")
     manager = BackupManager(database, staging.root.parent)
     with _exclusive_lock(manager.root / "locks" / "backup.lock"):

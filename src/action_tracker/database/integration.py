@@ -425,25 +425,72 @@ def commit_daily_bundle(cfg: Mapping[str, Any], bundle: CommitBundle, *, mode: s
     threshold = float((cfg.get("qa") or {}).get("max_localization_coverage_drop", 0.5))
     from ..operations.batch_staging import staging_from_config
     staging = staging_from_config(cfg, path) if role == "PRIMARY" else None
-    writer = ProductionWriter(path, role=role, localization_drop_threshold=threshold, staging=staging)
+    exact_replay = (cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay", False)
+    if type(exact_replay) is not bool:
+        raise ProductionDatabaseError("EXACT_DAILY_REPLAY_POLICY_INVALID")
+    if exact_replay and (staging is None or not (cfg.get("localization") or {}).get("registry_enabled", True)):
+        raise ProductionDatabaseError("EXACT_DAILY_REPLAY_REQUIRES_MANAGED_REGISTRY")
     if bundle.base_commit_id is None:
         # The writer performs the actual optimistic check.  This branch merely
         # makes the intent explicit and keeps first-commit behavior deterministic.
         base = latest_commit_id(path)
         if base is not None:
             bundle = _with_base_commit(bundle, base)
-    return writer.commit(bundle)
+    if exact_replay:
+        from ..operations.backup_manager import BackupManager, _exclusive_lock
+        from ..operations.storage_foundation import read_database
+        manager = BackupManager(path, staging.root.parent)
+        if not (manager.root / 'locks' / 'backup.lock').is_file():
+            raise ProductionDatabaseError('REGISTRY_DELTA_BACKUP_REQUIRED')
+        with _exclusive_lock(manager.root / 'locks' / 'backup.lock'):
+            ids = manager._current()
+            if not ids:
+                raise ProductionDatabaseError('REGISTRY_DELTA_BACKUP_REQUIRED')
+            receipt = manager.verify(ids[0])
+            with read_database(path) as current:
+                identity = manager.verifier.identity(current)
+            if (identity['database_id'], identity['schema_hash']) != (receipt['database_id'], receipt['schema_hash']):
+                raise ProductionDatabaseError('REGISTRY_DELTA_BACKUP_IDENTITY_MISMATCH')
+            baseline = {'path': manager._paths(ids[0])[1], 'backup_id': ids[0],
+                        'file_sha256': receipt['file_sha256']}
+            return ProductionWriter(path, role=role, localization_drop_threshold=threshold, staging=staging,
+                                    atomic_registry=True, registry_baseline=baseline,
+                                    registry_delta_limit=(cfg['sqlite_backup_v1'].get('max_registry_delta_bytes',
+                                                                                     128 * 1024**2))).commit(bundle)
+    return ProductionWriter(path, role=role, localization_drop_threshold=threshold, staging=staging).commit(bundle)
 
 
 def acknowledge_compatibility_exports(cfg: Mapping[str, Any], commit_id: str) -> dict[str, Any]:
     """Record that the legacy Excel/CSV projections are present and hashed."""
     state = Path(cfg["paths"]["state"])
-    return mark_export_sync(
+    exact_replay = (cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay", False)
+    if type(exact_replay) is not bool:
+        raise ProductionDatabaseError("EXACT_DAILY_REPLAY_POLICY_INVALID")
+    staging = None
+    if exact_replay:
+        from ..operations.batch_staging import staging_from_config
+        staging = staging_from_config(cfg, database_path(cfg))
+        if staging is None:
+            raise ProductionDatabaseError("EXACT_DAILY_REPLAY_REQUIRES_MANAGED_REGISTRY")
+    result = mark_export_sync(
         database_path(cfg), commit_id,
         master=Path(cfg["paths"]["master"]),
         known=state / "known_skus.csv",
         offline=state / "offline_skus.csv",
     )
+    if staging is not None and result["status"] == "SUCCESS":
+        from ..operations.projection_batch_evidence import ProjectionBatchEvidence
+        with connect(database_path(cfg)) as db:
+            row = db.execute("SELECT batch_id FROM storage_commit_ledger WHERE commit_id=?", (commit_id,)).fetchone()
+        if row is None:
+            raise ProductionDatabaseError("PROJECTION_BATCH_LEDGER_MISSING")
+        batch = staging.read(str(row[0]))
+        evidence = ProjectionBatchEvidence(staging.root.parent / "projection_batches").capture(
+            database_path(cfg), batch,
+            {"master": Path(cfg["paths"]["master"]), "known": state / "known_skus.csv",
+             "offline": state / "offline_skus.csv"})
+        result["projection_batch_id"] = evidence["receipt"]["batch_id"]
+    return result
 
 
 def regenerate_compatibility_exports(cfg: Mapping[str, Any], commit_id: str) -> dict[str, Any]:
@@ -497,7 +544,7 @@ def regenerate_compatibility_exports(cfg: Mapping[str, Any], commit_id: str) -> 
                 restore_tmp.write_bytes(payload)
                 os.replace(restore_tmp, path)
         raise
-    result = mark_export_sync(db_path, commit_id, master=master, known=known_path, offline=offline_path)
+    result = acknowledge_compatibility_exports(cfg, commit_id)
     result["rebuild"] = {"current": len(records), "known": len(known), "offline": len(offline),
                          "run_log_revisions": len(run_log_revisions)}
     return result

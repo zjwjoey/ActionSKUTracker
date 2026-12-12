@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -16,6 +17,17 @@ from ..contracts import SourceFacts, source_hash
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _validate_replay_timestamp(value: str | None) -> None:
+    if value is None:
+        return
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("REGISTRY_REPLAY_TIMESTAMP_INVALID") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("REGISTRY_REPLAY_TIMESTAMP_INVALID")
 
 
 class LocalizationRegistry:
@@ -43,14 +55,37 @@ class LocalizationRegistry:
             self._read_conn.close()
             self._read_conn = None
 
-    def register_source(self, official_sku: str, fields: Mapping[str, Any], source_hash: str, *, observed_at: str, source_run_id: str | None = None, hash_contract_version: str = SOURCE_HASH_CONTRACT_VERSION, raw_fields: Mapping[str, Any] | None = None, normalized_fields: Mapping[str, Any] | None = None, source_quality_status: str = "UNKNOWN") -> str:
-        source_id = str(uuid.uuid4())
+    def _validate_transaction(self, transaction: sqlite3.Connection | None) -> None:
+        if transaction is None:
+            return
+        if not transaction.in_transaction:
+            raise ValueError("REGISTRY_ACTIVE_TRANSACTION_REQUIRED")
+        main = next((row[2] for row in transaction.execute("PRAGMA database_list") if row[1] == "main"), "")
+        if not main or Path(main).resolve() != self.path.resolve():
+            raise ValueError("REGISTRY_TRANSACTION_DATABASE_MISMATCH")
+        if transaction.row_factory is not sqlite3.Row or transaction.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            raise ValueError("REGISTRY_TRANSACTION_CONFIGURATION_INVALID")
+
+    def register_source(self, official_sku: str, fields: Mapping[str, Any], source_hash: str, *, observed_at: str, source_run_id: str | None = None, hash_contract_version: str = SOURCE_HASH_CONTRACT_VERSION, raw_fields: Mapping[str, Any] | None = None, normalized_fields: Mapping[str, Any] | None = None, source_quality_status: str = "UNKNOWN", replay_timestamp: str | None = None, transaction: sqlite3.Connection | None = None) -> str:
+        _validate_replay_timestamp(replay_timestamp)
+        self._validate_transaction(transaction)
+        if replay_timestamp is not None and not source_run_id:
+            raise ValueError("REGISTRY_REPLAY_RUN_ID_REQUIRED")
+        def identity(kind: str, field: str = "") -> str:
+            if replay_timestamp is None:
+                return str(uuid.uuid4())
+            return str(uuid.uuid5(uuid.NAMESPACE_URL, canonical_json(
+                ["action-registry-v1", source_run_id, official_sku, source_hash,
+                 hash_contract_version, kind, field])))
+        def timestamp() -> str:
+            return replay_timestamp if replay_timestamp is not None else _now()
+        source_id = identity("source")
         payload = canonical_json(dict(fields))
         raw_payload = canonical_json(dict(raw_fields)) if raw_fields is not None else None
         normalized_payload = canonical_json(dict(normalized_fields or fields))
         raw_hash = value_hash(raw_payload) if raw_payload is not None else None
         normalized_hash = value_hash(normalized_payload)
-        with connect(self.path) as db:
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
             row = db.execute("SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_hash=? AND hash_contract_version=?", (official_sku, source_hash, hash_contract_version)).fetchone()
             if row:
                 return str(row[0])
@@ -71,11 +106,11 @@ class LocalizationRegistry:
                   AND s.source_version_id=(SELECT source_version_id FROM translation_source_versions
                     WHERE official_sku=? ORDER BY created_at DESC LIMIT 1)""", (official_sku, official_sku)).fetchall()
             prior_by_field = {str(row[0]): row for row in prior_rows}
-            db.execute("INSERT INTO translation_source_versions(source_version_id,official_sku,source_hash,hash_contract_version,source_fields_json,raw_fact_hash,normalized_fact_hash,raw_fact_json,normalized_fact_json,source_quality_status,observed_at,source_run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (source_id, official_sku, source_hash, hash_contract_version, payload, raw_hash, normalized_hash, raw_payload, normalized_payload, source_quality_status, observed_at, source_run_id, _now()))
+            db.execute("INSERT INTO translation_source_versions(source_version_id,official_sku,source_hash,hash_contract_version,source_fields_json,raw_fact_hash,normalized_fact_hash,raw_fact_json,normalized_fact_json,source_quality_status,observed_at,source_run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (source_id, official_sku, source_hash, hash_contract_version, payload, raw_hash, normalized_hash, raw_payload, normalized_payload, source_quality_status, observed_at, source_run_id, timestamp()))
             for field_name, value in fields.items():
                 if value is None:
                     continue
-                unit_id = str(uuid.uuid4())
+                unit_id = identity("unit", str(field_name))
                 text = str(value)
                 field_key = str(field_name)
                 text_hash = value_hash(text)
@@ -84,9 +119,9 @@ class LocalizationRegistry:
                                 and str(prior[16] or "").upper() == "PASS"
                                 and str(prior[17] or "NOT_RUN").upper() in {"PASS", "NOT_REQUIRED"}
                                 and str(prior[18] or "").upper() in {"APPROVED", "HUMAN_REVIEWED", "LOCKED"})
-                db.execute("INSERT INTO translation_units(unit_id,source_version_id,field_name,source_text,source_text_hash,target_language,status,current_revision_id,freshness_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (unit_id, source_id, field_key, text, text_hash, "zh", "APPROVED" if reusable else "PENDING", None, "FRESH", _now(), _now()))
+                db.execute("INSERT INTO translation_units(unit_id,source_version_id,field_name,source_text,source_text_hash,target_language,status,current_revision_id,freshness_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (unit_id, source_id, field_key, text, text_hash, "zh", "APPROVED" if reusable else "PENDING", None, "FRESH", timestamp(), timestamp()))
                 if reusable:
-                    revision_id = str(uuid.uuid4())
+                    revision_id = identity("revision", field_key)
                     db.execute("""INSERT INTO translation_revisions(
                         revision_id,unit_id,revision,target_text,target_hash,provider,model,
                         request_hash,response_hash,provider_call_id,provenance_json,request_id,
@@ -98,9 +133,9 @@ class LocalizationRegistry:
                         prior[8], prior[9], prior[10], prior[11], prior[12], prior[13], prior[14],
                         source_hash, str(prior[2]) if prior[2] else None,
                         "FIELD_SOURCE_UNCHANGED_REUSE", prior[16], prior[17], prior[18],
-                        prior[19], prior[20], _now()))
+                        prior[19], prior[20], timestamp()))
                     db.execute("UPDATE translation_units SET current_revision_id=? WHERE unit_id=?", (revision_id, unit_id))
-                    db.execute("INSERT INTO translation_revision_events(event_id,revision_id,event_type,actor,evidence_json,occurred_at) VALUES(?,?,?,?,?,?)", (str(uuid.uuid4()), revision_id, "REUSED", "system:field-freshness", json.dumps({"source_hash": source_hash, "field_name": field_key, "parent_revision_id": prior[2], "qa_status": prior[16], "canonical_qa_status": prior[17]}, ensure_ascii=False, sort_keys=True), _now()))
+                    db.execute("INSERT INTO translation_revision_events(event_id,revision_id,event_type,actor,evidence_json,occurred_at) VALUES(?,?,?,?,?,?)", (identity("reuse-event", field_key), revision_id, "REUSED", "system:field-freshness", json.dumps({"source_hash": source_hash, "field_name": field_key, "parent_revision_id": prior[2], "qa_status": prior[16], "canonical_qa_status": prior[17]}, ensure_ascii=False, sort_keys=True), timestamp()))
 
             # Mark only changed fields stale across prior source versions.
             for field_key, prior in prior_by_field.items():
@@ -110,22 +145,24 @@ class LocalizationRegistry:
                     continue
                 db.execute("""UPDATE translation_units SET freshness_status='STALE',status='STALE',updated_at=?
                     WHERE field_name=? AND source_version_id IN
-                    (SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_version_id<>?)""", (_now(), field_key, official_sku, source_id))
+                    (SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_version_id<>?)""", (timestamp(), field_key, official_sku, source_id))
                 db.execute("""UPDATE translation_revisions SET review_status='STALE'
                     WHERE unit_id IN (SELECT unit_id FROM translation_units WHERE field_name=?
                         AND source_version_id IN (SELECT source_version_id FROM translation_source_versions WHERE official_sku=? AND source_version_id<>?))
                       AND review_status IN ('APPROVED','HUMAN_REVIEWED','LOCKED')""", (field_key, official_sku, source_id))
         return source_id
 
-    def record_provider_call(self, *, provider: str, model: str, request_hash: str, response_hash: str | None, source_hash: str, status: str, usage: Mapping[str, Any] | None = None, error_code: str | None = None, request_id: str | None = None, latency_ms: int | None = None, retry_count: int = 0, cost_estimate: float | None = None, artifact_ref: str | None = None) -> str:
+    def record_provider_call(self, *, provider: str, model: str, request_hash: str, response_hash: str | None, source_hash: str, status: str, usage: Mapping[str, Any] | None = None, error_code: str | None = None, request_id: str | None = None, latency_ms: int | None = None, retry_count: int = 0, cost_estimate: float | None = None, artifact_ref: str | None = None, transaction: sqlite3.Connection | None = None) -> str:
+        self._validate_transaction(transaction)
         call_id = str(uuid.uuid4())
-        with connect(self.path) as db:
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
             db.execute("INSERT INTO translation_provider_calls(call_id,provider,model,request_hash,response_hash,source_hash,status,usage_json,request_id,latency_ms,retry_count,cost_estimate,artifact_ref,error_code,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (call_id, provider, model, request_hash, response_hash, source_hash, status, json.dumps(dict(usage or {}), ensure_ascii=False, sort_keys=True), request_id, latency_ms, retry_count, cost_estimate, artifact_ref, error_code, _now()))
         return call_id
 
-    def record_revision(self, *, unit_id: str, target_text: str, provider: str, model: str, request_hash: str, response_hash: str, qa_status: str = "PENDING", canonical_qa_status: str = "NOT_REQUIRED", review_status: str = "PENDING", request_id: str | None = None, policy_version: str | None = None, terminology_version: str | None = None, tm_version: str | None = None, source_hash: str | None = None, parent_revision_id: str | None = None, repair_reason: str | None = None, provider_call_id: str | None = None, provenance: Mapping[str, Any] | None = None) -> str:
+    def record_revision(self, *, unit_id: str, target_text: str, provider: str, model: str, request_hash: str, response_hash: str, qa_status: str = "PENDING", canonical_qa_status: str = "NOT_REQUIRED", review_status: str = "PENDING", request_id: str | None = None, policy_version: str | None = None, terminology_version: str | None = None, tm_version: str | None = None, source_hash: str | None = None, parent_revision_id: str | None = None, repair_reason: str | None = None, provider_call_id: str | None = None, provenance: Mapping[str, Any] | None = None, transaction: sqlite3.Connection | None = None) -> str:
+        self._validate_transaction(transaction)
         revision_id = str(uuid.uuid4())
-        with connect(self.path) as db:
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
             row = db.execute("SELECT COALESCE(MAX(revision),0) FROM translation_revisions WHERE unit_id=?", (unit_id,)).fetchone()
             revision = int(row[0]) + 1
             provenance_payload = dict(provenance or {})
@@ -143,10 +180,12 @@ class LocalizationRegistry:
                                 provenance: Mapping[str, Any] | None = None,
                                 terminology_version: str | None = None,
                                 canonical_qa_status: str = "NOT_REQUIRED",
-                                canonical_findings: Iterable[Mapping[str, Any]] = ()) -> str:
+                                canonical_findings: Iterable[Mapping[str, Any]] = (),
+                                transaction: sqlite3.Connection | None = None) -> str:
         """Create a field-only repair revision without overwriting its parent."""
+        self._validate_transaction(transaction)
         canonical = {"name": "name_es", "cat1": "cat1_es", "cat2": "cat2_es", "spec": "spec_es", "description": "desc_es", "details": "details_es"}.get(field_name, field_name)
-        with connect(self.path) as db:
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
             row = db.execute("""SELECT u.unit_id FROM translation_units u
                 JOIN translation_source_versions s ON s.source_version_id=u.source_version_id
                 WHERE s.official_sku=? AND s.source_hash=? AND u.field_name IN (?,?) LIMIT 1""", (official_sku, source_hash, field_name, canonical)).fetchone()
@@ -166,36 +205,44 @@ class LocalizationRegistry:
             provider_call_id=provider_call_id, provenance=revision_provenance,
             terminology_version=terminology_version, source_hash=source_hash,
             parent_revision_id=parent_revision_id, repair_reason=repair_reason,
-            qa_status=qa_status, canonical_qa_status=canonical_qa_status,
+            qa_status=qa_status, canonical_qa_status=canonical_qa_status, transaction=transaction,
         )
 
-    def record_finding(self, revision_id: str, *, rule_id: str, severity: str, evidence: Mapping[str, Any], status: str = "OPEN", field_name: str | None = None, qa_layer: str = "FACT", blocking: bool = True) -> str:
+    def record_finding(self, revision_id: str, *, rule_id: str, severity: str, evidence: Mapping[str, Any], status: str = "OPEN", field_name: str | None = None, qa_layer: str = "FACT", blocking: bool = True, transaction: sqlite3.Connection | None = None) -> str:
+        self._validate_transaction(transaction)
         finding_id = str(uuid.uuid4())
-        with connect(self.path) as db:
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
             db.execute("INSERT INTO translation_qa_findings(finding_id,revision_id,rule_id,severity,field_name,qa_layer,blocking,status,evidence_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (finding_id, revision_id, rule_id, severity, field_name, qa_layer, int(bool(blocking)), status, json.dumps(dict(evidence), ensure_ascii=False, sort_keys=True, default=str), _now()))
         return finding_id
 
-    def _revision_event(self, revision_id: str, event_type: str, actor: str, evidence: Mapping[str, Any] | None = None) -> None:
-        with connect(self.path) as db:
+    def _revision_event(self, revision_id: str, event_type: str, actor: str, evidence: Mapping[str, Any] | None = None,
+                        transaction: sqlite3.Connection | None = None) -> None:
+        self._validate_transaction(transaction)
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
             db.execute("INSERT INTO translation_revision_events(event_id,revision_id,event_type,actor,evidence_json,occurred_at) VALUES(?,?,?,?,?,?)", (str(uuid.uuid4()), revision_id, event_type, actor, json.dumps(dict(evidence or {}), ensure_ascii=False, sort_keys=True, default=str), _now()))
 
     def record_policy_decision(self, revision_id: str, *, decision: str, policy_id: str,
-                               policy_version: str, evidence: Mapping[str, Any] | None = None) -> None:
+                               policy_version: str, evidence: Mapping[str, Any] | None = None,
+                               transaction: sqlite3.Connection | None = None) -> None:
         """Persist auto-validation provenance in the existing revision log."""
         self._revision_event(
             revision_id,
             "AUTO_VALIDATED" if decision == "AUTO_VALIDATED" else "POLICY_REVIEW_REQUIRED",
             "workflow-v2:auto-policy",
             {"decision": decision, "policy_id": policy_id, "policy_version": policy_version, **dict(evidence or {})},
+            transaction=transaction,
         )
 
-    def approve_revision(self, revision_id: str, *, actor: str, auto: bool = False) -> bool:
-        if auto:
-            with connect(self.path) as db:
+    def approve_revision(self, revision_id: str, *, actor: str, auto: bool = False,
+                         transaction: sqlite3.Connection | None = None) -> bool:
+        self._validate_transaction(transaction)
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
+            if transaction is None:
+                db.execute('BEGIN IMMEDIATE')
+            if auto:
                 row = db.execute("SELECT value FROM schema_metadata WHERE key='auto_approval_enabled'").fetchone()
-            if not row or str(row[0]).lower() not in {"1", "true", "yes"}:
-                raise ValueError("AUTO_APPROVAL_DISABLED")
-        with connect(self.path) as db:
+                if not row or str(row[0]).lower() not in {"1", "true", "yes"}:
+                    raise ValueError("AUTO_APPROVAL_DISABLED")
             row = db.execute("SELECT qa_status,canonical_qa_status,review_status FROM translation_revisions WHERE revision_id=?", (revision_id,)).fetchone()
             if not row or str(row[0]).upper() != "PASS" or str(row[1] or "NOT_RUN").upper() not in {"PASS", "NOT_REQUIRED"}:
                 return False
@@ -207,36 +254,50 @@ class LocalizationRegistry:
             if cur.rowcount != 1:
                 return False
             db.execute("UPDATE translation_units SET status='APPROVED',updated_at=? WHERE current_revision_id=?", (approved_at, revision_id))
-        self._revision_event(revision_id, "AUTO_APPROVED" if auto else "APPROVED", actor)
-        return True
+            db.execute("INSERT INTO translation_revision_events(event_id,revision_id,event_type,actor,evidence_json,occurred_at) VALUES(?,?,?,?,?,?)",
+                       (str(uuid.uuid4()), revision_id, "AUTO_APPROVED" if auto else "APPROVED", actor, '{}', approved_at))
+            return True
 
-    def restore_unit_freshness_delegated(self, revision_id: str, *, actor: str, grant: Mapping[str, Any]) -> dict[str, Any]:
+    def restore_unit_freshness_delegated(self, revision_id: str, *, actor: str, grant: Mapping[str, Any],
+                                         transaction: sqlite3.Connection | None = None,
+                                         evidence_copies: Mapping[str, Path] | None = None) -> dict[str, Any]:
         """Rebind a reviewed current-source unit without bypassing source QA."""
         from ..delegated_approval import CURRENT_VERSION, validate_delegated_revision
         if grant.get("contract") != CURRENT_VERSION:
             raise PermissionError("DELEGATION_CURRENT_SCOPE_REQUIRED")
-        with connect(self.path) as db:
+        self._validate_transaction(transaction)
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
+            if transaction is None:
+                db.execute('BEGIN IMMEDIATE')
             evidence = validate_delegated_revision(db, grant, actor=actor, revision_id=revision_id,
-                require_approved=False, allow_stale_unit=True)
+                require_approved=False, allow_stale_unit=True, evidence_copies=evidence_copies)
             fresh = db.execute("SELECT freshness_status FROM translation_units WHERE current_revision_id=?", (revision_id,)).fetchone()
             if fresh[0] == "FRESH":
                 return {"status": "ALREADY_FRESH"}
             db.execute("UPDATE translation_units SET freshness_status='FRESH',updated_at=? WHERE current_revision_id=?",
                        (_now(), revision_id))
-        self._revision_event(revision_id, "OWNER_DELEGATED_FRESHNESS_REBOUND", actor, evidence)
-        return {"status": "FRESH"}
+            db.execute("INSERT INTO translation_revision_events(event_id,revision_id,event_type,actor,evidence_json,occurred_at) VALUES(?,?,?,?,?,?)",
+                (str(uuid.uuid4()), revision_id, 'OWNER_DELEGATED_FRESHNESS_REBOUND', actor,
+                 json.dumps(evidence, ensure_ascii=False, sort_keys=True), _now()))
+            return {"status": "FRESH"}
 
-    def approve_revision_delegated(self, revision_id: str, *, actor: str, grant: Mapping[str, Any]) -> dict[str, Any]:
+    def approve_revision_delegated(self, revision_id: str, *, actor: str, grant: Mapping[str, Any],
+                                   transaction: sqlite3.Connection | None = None,
+                                   evidence_copies: Mapping[str, Path] | None = None) -> dict[str, Any]:
         """Approve one reviewed revision under its explicit Owner scope."""
         from ..delegated_approval import validate_delegated_revision
-        with connect(self.path) as db:
-            db.execute("BEGIN IMMEDIATE")
-            evidence = validate_delegated_revision(db, grant, actor=actor, revision_id=revision_id, require_approved=False)
+        self._validate_transaction(transaction)
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
+            if transaction is None:
+                db.execute("BEGIN IMMEDIATE")
+            evidence = validate_delegated_revision(db, grant, actor=actor, revision_id=revision_id,
+                                                   require_approved=False, evidence_copies=evidence_copies)
             previous = db.execute("SELECT review_status,approved_by FROM translation_revisions WHERE revision_id=?", (revision_id,)).fetchone()
             if previous[0] == "APPROVED":
                 if previous[1] != actor:
                     raise PermissionError("DELEGATION_EXISTING_APPROVAL_OWNER")
-                validate_delegated_revision(db, grant, actor=actor, revision_id=revision_id)
+                validate_delegated_revision(db, grant, actor=actor, revision_id=revision_id,
+                                            evidence_copies=evidence_copies)
                 return {"status": "ALREADY_APPROVED", **evidence}
             now = _now()
             db.execute("UPDATE translation_revisions SET review_status='APPROVED',approved_by=?,approved_at=? WHERE revision_id=?", (actor, now, revision_id))
@@ -343,12 +404,14 @@ class LocalizationRegistry:
             db.execute(f"INSERT INTO {table}(tm_id,source_language,target_language,source_text,target_text,source_hash,normalized_source_hash,match_type,normalization_version,field_name,family_id,context_key,approval_status,source_revision_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (tm_id, "es", "zh", source_text, target_text, source_hash, value_hash(normalize_memory_source(source_text)), match_type, normalization_version, field_name, family_id, context_key, approval_status, source_revision_id, _now()))
         return tm_id
 
-    def ingest_records(self, records: Iterable[Mapping[str, Any]], *, source_run_id: str, observed_at: str) -> dict[str, int]:
+    def ingest_records(self, records: Iterable[Mapping[str, Any]], *, source_run_id: str, observed_at: str, replay_timestamp: str | None = None, transaction: sqlite3.Connection | None = None) -> dict[str, int]:
         """Register only source versions and queue unresolved units.
 
         This is an explicit shadow operation. It never updates product facts,
         localizations, Master or dictionary files.
         """
+        _validate_replay_timestamp(replay_timestamp)
+        self._validate_transaction(transaction)
         source_count = unit_count = queue_count = skipped = 0
         for record in records:
             facts = SourceFacts.from_record(record)
@@ -367,9 +430,10 @@ class LocalizationRegistry:
                 fields[key] = None if raw_value is None else str(raw_value).strip()
             aggregate_hash = source_hash(fields)
             source_id = self.register_source(facts.sku, fields, aggregate_hash,
-                observed_at=record.get('_registry_observed_at', observed_at), source_run_id=source_run_id)
+                observed_at=record.get('_registry_observed_at', observed_at), source_run_id=source_run_id,
+                replay_timestamp=replay_timestamp, transaction=transaction)
             source_count += 1
-            with connect(self.path) as db:
+            with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
                 units = db.execute("""SELECT u.unit_id,u.field_name,u.source_text,u.current_revision_id,
                     r.qa_status,r.canonical_qa_status,r.review_status FROM translation_units u
                     LEFT JOIN translation_revisions r ON r.revision_id=u.current_revision_id
@@ -391,7 +455,7 @@ class LocalizationRegistry:
                         continue
                     canonical = {"name_es": "name", "cat1_es": "cat1", "cat2_es": "cat2", "spec_es": "spec", "desc_es": "description", "details_es": "details"}.get(str(unit["field_name"]), str(unit["field_name"]))
                     queue_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"translation:{facts.sku}:{aggregate_hash}:{canonical}"))
-                    db.execute("INSERT OR IGNORE INTO translation_queue(queue_id,official_sku,language,source_hash,requested_fields,reason,priority,status,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (queue_id, facts.sku, "zh", aggregate_hash, canonical, "SOURCE_VERSION_NEW_OR_CHANGED", "NORMAL", "PENDING", source_run_id, _now()))
+                    db.execute("INSERT OR IGNORE INTO translation_queue(queue_id,official_sku,language,source_hash,requested_fields,reason,priority,status,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (queue_id, facts.sku, "zh", aggregate_hash, canonical, "SOURCE_VERSION_NEW_OR_CHANGED", "NORMAL", "PENDING", source_run_id, replay_timestamp if replay_timestamp is not None else _now()))
                     queue_count += 1
         return {"source_versions": source_count, "units": unit_count, "queue_insert_attempts": queue_count, "skipped": skipped}
 
@@ -415,18 +479,21 @@ class LocalizationRegistry:
         return [dict(row) for row in rows]
 
     def claim_queue(self, *, limit: int = 50, worker_id: str = "localization-worker", run_id: str | None = None,
-                    official_skus: Iterable[str] | None = None, queue_ids: Iterable[str] | None = None) -> list[dict[str, Any]]:
+                    official_skus: Iterable[str] | None = None, queue_ids: Iterable[str] | None = None,
+                    transaction: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
         """Atomically claim pending/retry units so a worker cannot double-consume.
 
         Workflow V2 passes its run id so a bounded run cannot claim durable
         queue work belonging to another extraction.  The default remains
         global for the standalone translation worker.
         """
+        self._validate_transaction(transaction)
         now = _now()
         stale_before = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
         claimed: list[dict[str, Any]] = []
-        with connect(self.path) as db:
-            db.execute("BEGIN IMMEDIATE")
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
+            if transaction is None:
+                db.execute("BEGIN IMMEDIATE")
             # A worker can be interrupted after claiming rows but before it
             # records a result.  Requeue only old claims so a resumed run can
             # recover them without two live workers processing the same unit.
@@ -462,16 +529,19 @@ class LocalizationRegistry:
                 cur = db.execute("UPDATE translation_queue SET status='CLAIMED',claimed_at=?,last_error=? WHERE queue_id=? AND status IN ('PENDING','RETRY')", (now, worker_id, row[0]))
                 if cur.rowcount == 1:
                     claimed.append(dict(row))
-            db.commit()
+            if transaction is None:
+                db.commit()
         return claimed
 
-    def complete_queue(self, queue_id: str) -> bool:
-        with connect(self.path) as db:
+    def complete_queue(self, queue_id: str, *, transaction: sqlite3.Connection | None = None) -> bool:
+        self._validate_transaction(transaction)
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
             cur = db.execute("UPDATE translation_queue SET status='COMPLETED',completed_at=? WHERE queue_id=? AND status='CLAIMED'", (_now(), queue_id))
             return cur.rowcount == 1
 
-    def fail_queue(self, queue_id: str, error: str, *, retry: bool = True, max_retries: int = 3) -> bool:
-        with connect(self.path) as db:
+    def fail_queue(self, queue_id: str, error: str, *, retry: bool = True, max_retries: int = 3, transaction: sqlite3.Connection | None = None) -> bool:
+        self._validate_transaction(transaction)
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
             row = db.execute("SELECT retry_count FROM translation_queue WHERE queue_id=? AND status='CLAIMED'", (queue_id,)).fetchone()
             if not row:
                 return False
@@ -480,9 +550,10 @@ class LocalizationRegistry:
             cur = db.execute("UPDATE translation_queue SET status=?,retry_count=?,last_error=? WHERE queue_id=? AND status='CLAIMED'", (status, count, str(error)[:1000], queue_id))
             return cur.rowcount == 1
 
-    def block_queue(self, queue_id: str, error: str) -> bool:
+    def block_queue(self, queue_id: str, error: str, *, transaction: sqlite3.Connection | None = None) -> bool:
         """Terminally block a queue item after a deterministic QA blocker."""
-        with connect(self.path) as db:
+        self._validate_transaction(transaction)
+        with (nullcontext(transaction) if transaction is not None else connect(self.path)) as db:
             cur = db.execute("UPDATE translation_queue SET status='BLOCKED',last_error=? WHERE queue_id=? AND status='CLAIMED'", (str(error)[:1000], queue_id))
             return cur.rowcount == 1
 

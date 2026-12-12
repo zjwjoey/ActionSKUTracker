@@ -884,6 +884,9 @@ def main(argv=None) -> int:
         except Exception as exc:
             print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), file=sys.stderr); return 2
     if args.command == "translation-worker":
+        if not args.dry_run and (cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay") is True:
+            print(json.dumps({"error": "EXACT_DAILY_REPLAY_REQUIRES_WORKFLOW_V2_TRANSLATION"}), file=sys.stderr)
+            return 2
         from .localization.runtime_builder import build_translation_runtime
         try:
             runtime = build_translation_runtime(cfg, allow_provider=bool(args.provider))
@@ -1269,15 +1272,31 @@ def main(argv=None) -> int:
         from .database.integration import database_path
         from .localization.registry.repository import LocalizationRegistry
         from .workflow_v2.review_approval import apply_owner_decisions_csv
+        from .operations.storage_foundation import StorageError
         try:
+            policy = cfg.get('sqlite_backup_v1') or {}
+            exact_replay = policy.get('exact_daily_replay', False)
+            if type(exact_replay) is not bool:
+                raise ValueError('EXACT_DAILY_REPLAY_POLICY_INVALID')
+            manager = None
+            if exact_replay:
+                from .operations.batch_staging import staging_from_config
+                from .operations.backup_manager import BackupManager
+                staging = staging_from_config(cfg, database_path(cfg))
+                if staging is None:
+                    raise ValueError('EXACT_DAILY_REPLAY_REQUIRES_MANAGED_REGISTRY')
+                manager = BackupManager(database_path(cfg), staging.root.parent,
+                    keep=policy.get('keep_latest', 1), max_seconds=policy.get('max_copy_seconds', 900),
+                    reserve_bytes=policy.get('reserve_bytes', 64 * 1024**2))
             registry = LocalizationRegistry(database_path(cfg), role="PRIMARY")
             result = apply_owner_decisions_csv(
                 registry, Path(args.review_csv), Path(args.owner_decisions_csv),
-                actor=args.actor, report_path=Path(args.report),
+                actor=args.actor, report_path=Path(args.report), approval_manager=manager,
             )
-        except ValueError as exc:
+        except (ValueError, StorageError) as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr); return 20
-        print(json.dumps(result, ensure_ascii=False)); return 0
+        print(json.dumps(result, ensure_ascii=False))
+        return 21 if (result.get('recovery_task') or {}).get('status') == 'COMMITTED_RECEIPT_PENDING' else 0
     if args.command == "data-update-v2":
         from .config import validate_phase1_profile
         from .workflow_v2.runner import run_workflow_v2

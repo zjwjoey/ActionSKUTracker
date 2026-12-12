@@ -11,6 +11,51 @@ from action_tracker.operations.recovery_projections import rebuild_recovery_proj
 from action_tracker.operations.storage_foundation import StorageError, sha256_file
 
 
+def test_windows_rename_retry_and_persistent_denial_preserve_candidate(tmp_path, monkeypatch):
+    from action_tracker.operations import recovery_projections as projections
+    stage, final = tmp_path / 'stage', tmp_path / 'final'
+    stage.mkdir()
+    (stage / 'evidence').write_text('verified', encoding='utf8')
+    rename = projections.os.rename
+    attempts = []
+    def delayed(source, target):
+        attempts.append(1)
+        if len(attempts) <= 2:
+            exc = PermissionError('temporary Windows access denial')
+            exc.winerror = 5
+            raise exc
+        rename(source, target)
+    monkeypatch.setattr(projections.os, 'rename', delayed)
+    monkeypatch.setattr(projections.time, 'sleep', lambda _: None)
+    projections._publish_projection_directory(stage, final)
+    assert len(attempts) == 3 and (final / 'evidence').read_text(encoding='utf8') == 'verified'
+    stage.mkdir()
+    def denied(source, target):
+        exc = PermissionError('persistent Windows access denial')
+        exc.winerror = 5
+        raise exc
+    monkeypatch.setattr(projections.os, 'rename', denied)
+    other = tmp_path / 'other'
+    with pytest.raises(PermissionError, match='persistent Windows'):
+        projections._publish_projection_directory(stage, other)
+    assert stage.is_dir() and not other.exists()
+
+
+def test_rename_retry_refuses_a_target_created_during_wait(tmp_path, monkeypatch):
+    from action_tracker.operations import recovery_projections as projections
+    stage, final = tmp_path / 'stage', tmp_path / 'final'
+    stage.mkdir()
+    def denied(source, target):
+        exc = PermissionError('busy')
+        exc.winerror = 32
+        raise exc
+    monkeypatch.setattr(projections.os, 'rename', denied)
+    monkeypatch.setattr(projections.time, 'sleep', lambda _: final.mkdir())
+    with pytest.raises(StorageError, match='RECOVERY_PROJECTION_TARGET_EXISTS'):
+        projections._publish_projection_directory(stage, final)
+    assert stage.is_dir() and final.is_dir()
+
+
 def test_rebuild_projections_uses_candidate_head_and_bilingual_rows(tmp_path):
     candidate = tmp_path / "candidate.sqlite3"
     commit = ProductionWriter(candidate, role="PRIMARY").commit(CommitBundle(

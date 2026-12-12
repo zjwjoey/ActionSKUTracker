@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import openpyxl
@@ -16,6 +18,25 @@ from ..excel.writer import EVENT_HISTORY_HEADERS, PRICE_HISTORY_HEADERS, RUN_LOG
 from ..services.review import REVIEW_HEADERS
 from .backup_manager import _publish_json, _sync_directory
 from .storage_foundation import StorageError, database_identity, read_database, sha256_file
+
+log = logging.getLogger(__name__)
+
+
+def _publish_projection_directory(staging: Path, final: Path) -> None:
+    """Retry brief Windows directory sharing/permission failures, fail closed otherwise."""
+    delays = (0.05, 0.15, 0.35, 0.75, 1.5)
+    for attempt in range(len(delays) + 1):
+        if final.exists() or final.is_symlink():
+            raise StorageError('RECOVERY_PROJECTION_TARGET_EXISTS')
+        try:
+            os.rename(staging, final)
+            return
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) not in (5, 32, 33) or attempt == len(delays):
+                raise
+            log.warning('Recovery projection directory rename blocked (winerror=%s, attempt=%s): %s',
+                        exc.winerror, attempt + 1, exc)
+            time.sleep(delays[attempt])
 
 
 def _sheet(workbook, title, headers, rows) -> int:
@@ -136,6 +157,6 @@ def rebuild_recovery_projections(database: Path, head: str) -> dict:
                   "output_dir": str(final), "sheets": sheets, "known_count": len(known),
                   "offline_count": len(offline), "sha256": hashes}
         _publish_json(staging / "projection-receipt.json", report)
-        os.rename(staging, final)
+        _publish_projection_directory(staging, final)
         _sync_directory(final.parent)
         return report

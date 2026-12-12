@@ -8,6 +8,7 @@ explicit.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -214,7 +215,7 @@ class WorkflowV2Runner:
         self._persist_state(name)
 
     def _prepare_translation_resume_recovery(self) -> None:
-        """Re-run only this workflow's translation tail when queue work exists.
+        """Re-run only this workflow's translation plan and tail when work exists.
 
         A deterministic QA-rule correction can explicitly requeue selected
         items through ``LocalizationRegistry.requeue_blocked``.  Resuming the
@@ -230,7 +231,7 @@ class WorkflowV2Runner:
             with connect(self.temp_db) as db:
                 rows = db.execute(
                     "SELECT queue_id,official_sku,requested_fields,status FROM translation_queue "
-                    "WHERE run_id=? AND status IN ('PENDING','RETRY') ORDER BY created_at",
+                    "WHERE run_id=? AND status IN ('PENDING','RETRY','CLAIMED') ORDER BY created_at",
                     (self._translation_source_run_id(),),
                 ).fetchall()
         except sqlite3.OperationalError:
@@ -238,7 +239,8 @@ class WorkflowV2Runner:
         if not rows:
             return
         recovery = {
-            "reason": "RUN_SCOPED_REQUEUED_TRANSLATION_WORK",
+            "reason": ("RUN_SCOPED_INCOMPLETE_TRANSLATION_WORK" if any(str(row[3]) == "CLAIMED" for row in rows)
+                       else "RUN_SCOPED_REQUEUED_TRANSLATION_WORK"),
             "queue_ids": [str(row[0]) for row in rows],
             "skus": sorted({str(row[1]) for row in rows}),
             "fields": sorted({str(row[2]) for row in rows}),
@@ -248,7 +250,7 @@ class WorkflowV2Runner:
         # Preserve all fact/source stages.  Only work that derives from the
         # selected translation queues is invalidated for an actual retry.
         for stage in (
-            "QWEN_TRANSLATE", "TRANSLATION_QA", "TRANSLATION_POLICY",
+            "TRANSLATION_PLAN", "QWEN_TRANSLATE", "TRANSLATION_QA", "TRANSLATION_POLICY",
             "TRANSLATION_APPLY", "EXPORT_AUDIT", "EXPORT_WRITE",
         ):
             self.stages.pop(stage, None)
@@ -416,6 +418,9 @@ class WorkflowV2Runner:
         try:
             evidence = managed_recovery_receipt(self.cfg, self.temp_db)
             if evidence is None:
+                if (self.cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay") is True:
+                    from ..operations.storage_foundation import StorageError
+                    raise StorageError("EXACT_DAILY_REPLAY_REQUIRES_MANAGED_BACKUP")
                 evidence = backup_sqlite(self.temp_db, backup_path, run_id=self.context.workflow_run_id)
         except Exception as exc:
             return StageResult("BLOCKED", {"reason": "PRODUCTION_BACKUP_FAILED", "error": str(exc)}, "PRODUCTION_BACKUP_FAILED")
@@ -660,12 +665,47 @@ class WorkflowV2Runner:
                 ready_fields.append({"sku": row.get("sku"), "field": field, "status": "READY"})
         return StageResult("PASS", {"translation_source_ready": True, "source_hashes": len(self.records or []), "ready_fields": ready_fields, "pending_fields": pending_fields, "field_level": True})
     def _registry_ingest(self) -> StageResult:
+        ingest_task_id = None
+        exact = self.production_primary and (self.cfg.get('sqlite_backup_v1') or {}).get('exact_daily_replay') is True
+        if exact:
+            from .fact_adapter import load_committed_daily_source
+            from ..operations.registry_approval_batch import run_configured_ingest_task
+            from ..operations.storage_foundation import StorageError
+            source = load_committed_daily_source(self.cfg, business_date=self.context.business_date)
+            if (source['primary_head'] != self.context.source_commit_id or
+                source['collection_run_id'] != self._translation_source_run_id()):
+                raise StorageError('REGISTRY_INGEST_WORKFLOW_SOURCE_CHANGED')
+            fields = ('name_es', 'cat1_es', 'cat2_es', 'spec_es', 'desc_es', 'details_es')
+            records = []
+            for row in self._records_for_registry():
+                record = {'sku':str(row.get('sku') or row.get('official_sku') or ''),
+                          **{field:row.get(field) for field in fields}}
+                for field in ('_registry_allowed_fields', '_registry_observed_at'):
+                    if field in row:
+                        record[field] = row[field]
+                records.append(record)
+            records.sort(key=lambda item: item['sku'])
+            request = {'source_ready':bool(self.context.source_ready), 'source_commit_id':source['primary_head'],
+                       'fact_commit_id':source['fact_commit_id'], 'source_run_id':source['collection_run_id'],
+                       'observed_at':self.context.business_date, 'records':records}
+            scope = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+            task_id = 'workflow-ingest-' + hashlib.sha256(scope.encode('utf8')).hexdigest()
+            outcome = run_configured_ingest_task(self.cfg, self.temp_db, task_id, request)
+            if outcome['status'] == 'COMMITTED_RECEIPT_PENDING':
+                raise StorageError('REGISTRY_INGEST_RECEIPT_PENDING_RETRY_SAME_TASK')
+            result = outcome['ingest_result']
+            ingest_task_id = task_id
         from ..localization.runtime_builder import build_translation_runtime
         configured_ai = dict((self.cfg.get("localization") or {}).get("ai") or {})
         allow_configured_provider = bool(self.auto_translation and self.provider is None and configured_ai.get("enabled"))
         self.translation_runtime = build_translation_runtime(self._runtime_cfg(), db_path=self.temp_db, allow_provider=allow_configured_provider)
-        result = self.translation_runtime.registry.ingest_records(self._records_for_registry(), source_run_id=self._translation_source_run_id(), observed_at=self.context.business_date)
-        return StageResult("PASS", {"registry": "TranslationRegistryV1", **result, "production_registry_write": self.production_primary, "formal_chinese_changes": 0})
+        if not exact:
+            result = self.translation_runtime.registry.ingest_records(self._records_for_registry(), source_run_id=self._translation_source_run_id(), observed_at=self.context.business_date)
+        details = {"registry": "TranslationRegistryV1", **result,
+                   "production_registry_write": self.production_primary, "formal_chinese_changes": 0}
+        if ingest_task_id:
+            details["ingest_task_id"] = ingest_task_id
+        return StageResult("PASS", details)
     def _translation_plan(self) -> StageResult:
         if self.translation_runtime is None: self._registry_ingest()
         from ..database.connection import connect
@@ -676,7 +716,7 @@ class WorkflowV2Runner:
             # unbounded historical Qwen batch and claim unrelated work.
             rows = [dict(row) for row in db.execute(
                 "SELECT official_sku AS sku, requested_fields, source_hash, reason "
-                "FROM translation_queue WHERE run_id=? AND status IN ('PENDING','RETRY') ORDER BY created_at",
+                "FROM translation_queue WHERE run_id=? AND status IN ('PENDING','RETRY','CLAIMED') ORDER BY created_at",
                 (self._translation_source_run_id(),),
             ).fetchall()]
         self.translation_plan = rows
@@ -685,11 +725,54 @@ class WorkflowV2Runner:
 
     def _translation_source_run_id(self) -> str:
         return str(self.context.collection_run_id or self.context.workflow_run_id) if self.production_primary else self.context.workflow_run_id
+    def _recoverable_translation_claim(self, checkpoint_path: Path, ingest_task_id: str | None, batch_limit: int):
+        from ..database.connection import connect
+        from ..operations.backup_manager import _publish_json
+        from ..operations.storage_foundation import StorageError
+
+        if not ingest_task_id:
+            raise StorageError("WORKFLOW_TRANSLATION_INGEST_RECEIPT_REQUIRED")
+        scope = {"workflow_run_id": self.context.workflow_run_id,
+                 "source_commit_id": self.context.source_commit_id,
+                 "source_run_id": self._translation_source_run_id(),
+                 "ingest_task_id": ingest_task_id}
+        checkpoint = None
+        if checkpoint_path.is_symlink():
+            raise StorageError("WORKFLOW_TRANSLATION_CHECKPOINT_INVALID")
+        if checkpoint_path.exists():
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            if (not isinstance(checkpoint, dict) or checkpoint.get("scope") != scope or
+                    type(checkpoint.get("sequence")) is not int or checkpoint["sequence"] < 1 or
+                    type(checkpoint.get("limit")) is not int or checkpoint["limit"] < 1 or
+                    type(checkpoint.get("finished")) is not bool):
+                raise StorageError("WORKFLOW_TRANSLATION_CHECKPOINT_INVALID")
+        with connect(self.temp_db) as db:
+            pending = db.execute(
+                "SELECT 1 FROM translation_queue WHERE run_id=? AND status IN ('PENDING','RETRY','CLAIMED') LIMIT 1",
+                (scope["source_run_id"],),
+            ).fetchone()
+        if checkpoint is None or (checkpoint["finished"] and pending):
+            checkpoint = {"scope": scope, "sequence": checkpoint["sequence"] + 1 if checkpoint else 1,
+                          "limit": batch_limit, "finished": False}
+            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            _publish_json(checkpoint_path, checkpoint)
+        sequence = checkpoint["sequence"]
+        claim = {"source_run_id": scope["source_run_id"], "source_commit_id": scope["source_commit_id"],
+                 "ingest_task_id": ingest_task_id, "worker_id": f"workflow-v2:{scope['workflow_run_id']}:{sequence}",
+                 "limit": checkpoint["limit"]}
+        encoded = json.dumps(claim, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return "workflow-claim-" + hashlib.sha256(encoded).hexdigest(), claim, checkpoint
+
     def _qwen_translate(self) -> StageResult:
-        if not self.translation_plan: return StageResult("PASS", {"called": 0, "reason": "NO_CHANGED_FIELDS"})
+        exact = self.production_primary and (self.cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay") is True
+        checkpoint_path = self.directory / "translation_claim.json"
+        if not self.translation_plan and not (exact and (checkpoint_path.exists() or checkpoint_path.is_symlink())):
+            return StageResult("PASS", {"called": 0, "reason": "NO_CHANGED_FIELDS"})
         if not self.auto_translation: return StageResult("SKIPPED", {"reason": "AUTO_TRANSLATION_DISABLED", "queued": len(self.translation_plan)})
         if not self.context.source_ready or not self.context.source_commit_id: return StageResult("BLOCKED", {"reason": "QWEN_GATE_NOT_SATISFIED"}, "QWEN_GATE_BLOCKED")
-        if self.translation_runtime is None: self._registry_ingest()
+        ingest = self.stages.get("REGISTRY_INGEST", StageResult())
+        if self.translation_runtime is None or (exact and not ingest.details.get("ingest_task_id")):
+            ingest = self._registry_ingest()
         provider = self.provider or self.translation_runtime.provider
         if provider is None or not hasattr(provider, "translate"):
             return StageResult("BLOCKED", {"reason": "PROVIDER_NOT_CONFIGURED"}, "TRANSLATION_PROVIDER_MISSING")
@@ -697,12 +780,27 @@ class WorkflowV2Runner:
         self.translation_runtime.worker.resolver.provider = provider
         options = dict(self.cfg.get("workflow_v2") or {})
         configured_limit = int(options.get("translation_batch_limit") or 50)
-        batch_limit = max(1, min(len(self.translation_plan), configured_limit))
-        result = self.translation_runtime.worker.process_once(
-            limit=batch_limit,
-            worker_id=f"workflow-v2:{self.context.workflow_run_id}",
-            run_id=self._translation_source_run_id(),
-        )
+        batch_limit = max(1, configured_limit if exact else min(len(self.translation_plan), configured_limit))
+        if exact:
+            from ..operations.backup_manager import _publish_json
+            from ..operations.candidate_batch_worker import process_claimed_provider_batch
+            from ..operations.registry_approval_batch import run_configured_claim_task
+            from ..operations.storage_foundation import StorageError
+
+            claim_id, claim, checkpoint = self._recoverable_translation_claim(
+                checkpoint_path, ingest.details.get("ingest_task_id"), batch_limit)
+            batch_limit = claim["limit"]
+            receipt = run_configured_claim_task(self.cfg, self.temp_db, claim_id, claim, allow_consumed=True)
+            if receipt["status"] not in {"COMMITTED", "ALREADY_COMMITTED"}:
+                raise StorageError("WORKFLOW_TRANSLATION_CLAIM_RECEIPT_PENDING")
+            result = process_claimed_provider_batch(
+                self.cfg, self.temp_db, claim_task_id=claim_id, claim=claim, worker=self.translation_runtime.worker)
+        else:
+            result = self.translation_runtime.worker.process_once(
+                limit=batch_limit,
+                worker_id=f"workflow-v2:{self.context.workflow_run_id}",
+                run_id=self._translation_source_run_id(),
+            )
         from ..database.connection import connect
         canonical_to_field = {"name": "name", "cat1": "cat1", "cat2": "cat2", "spec": "spec", "description": "description", "details": "details"}
         grouped: dict[str, dict[str, Any]] = {}
@@ -730,23 +828,28 @@ class WorkflowV2Runner:
         # queue, otherwise the second batch is reported as if the first batch
         # had never completed.
         with connect(self.temp_db) as db:
-            remaining = int(db.execute(
-                "SELECT COUNT(*) FROM translation_queue WHERE run_id=? AND status IN ('PENDING','RETRY','CLAIMED')",
+            queue_counts = dict(db.execute(
+                "SELECT status,COUNT(*) FROM translation_queue WHERE run_id=? GROUP BY status",
                 (self._translation_source_run_id(),),
-            ).fetchone()[0])
-        provider_calls = result.completed + result.retried + result.failed + result.blocked
+            ))
+        remaining = sum(queue_counts.get(status, 0) for status in ("PENDING", "RETRY", "CLAIMED"))
+        failures = queue_counts.get("FAILED", 0) if exact else result.failed
+        provider_calls = result.provider_calls if exact else result.completed + result.retried + result.failed + result.blocked
         details = {"called": provider_calls, "provider_calls": provider_calls, "batch_limit": batch_limit, "queued": len(self.translation_plan), "remaining": remaining, "worker": result.as_dict()}
+        if exact:
+            details["run_queue"] = queue_counts
+            _publish_json(checkpoint_path, {**checkpoint, "finished": True})
         if remaining:
-            status = "DEGRADED" if result.retried else ("PENDING" if result.failed == 0 else "DEGRADED")
+            status = "DEGRADED" if result.retried else ("PENDING" if failures == 0 else "DEGRADED")
             details["reason"] = "TRANSLATION_PROVIDER_RETRY" if result.retried else "TRANSLATION_BATCH_REMAINS"
-        elif result.failed:
+        elif failures:
             status = "FAILED"
         else:
             # A blocked unit is surfaced by Translation QA as a deterministic
             # translation blocker; it must not prevent the QA stage from
             # producing the field-level evidence.
             status = "PASS"
-        return StageResult(status, details, "TRANSLATION_PROVIDER_FAILED" if result.failed else None, retryable=bool(remaining or result.retried))
+        return StageResult(status, details, "TRANSLATION_PROVIDER_FAILED" if failures else None, retryable=bool(remaining or result.retried))
     def _translation_qa(self) -> StageResult:
         if not self.translation_results:
             self.context.translation_ready = not self.translation_plan
@@ -756,7 +859,9 @@ class WorkflowV2Runner:
         if self.stages.get("QWEN_TRANSLATE", StageResult()).status in {"PENDING", "DEGRADED"}:
             self.context.translation_ready = False; self.context.translation_pending = True
             return StageResult("PENDING", {"reason": "TRANSLATION_BATCH_REMAINS", "rows": rows, "remaining": self.stages.get("QWEN_TRANSLATE").details.get("remaining", 0)}, retryable=True)
-        passed = all(row.get("status") == "PASS" for row in self.translation_results) and not int(worker.get("blocked", 0) or 0)
+        run_queue = self.stages.get("QWEN_TRANSLATE", StageResult()).details.get("run_queue", {})
+        passed = all(row.get("status") == "PASS" for row in self.translation_results) and not (
+            int(worker.get("blocked", 0) or 0) or run_queue.get("BLOCKED", 0))
         self.context.translation_ready = passed
         if not passed:
             return StageResult("BLOCKED", {"passed": False, "rows": rows, "worker": worker}, "TRANSLATION_QA_FAILED")
@@ -774,7 +879,7 @@ class WorkflowV2Runner:
         decisions = []
         with connect(self.temp_db) as db:
             rows = db.execute("""SELECT DISTINCT s.official_sku,u.field_name,u.unit_id,r.revision_id,r.source_hash,
-                r.qa_status,r.canonical_qa_status,r.review_status,r.target_text
+                r.qa_status,r.canonical_qa_status,r.review_status,r.target_text,r.target_hash
                 FROM translation_revisions r JOIN translation_units u ON u.current_revision_id=r.revision_id
                 JOIN translation_source_versions s ON s.source_version_id=u.source_version_id
                 JOIN translation_queue q ON q.official_sku=s.official_sku AND q.source_hash=s.source_hash
@@ -783,7 +888,10 @@ class WorkflowV2Runner:
                         WHEN 'cat2_es' THEN 'cat2' WHEN 'spec_es' THEN 'spec'
                         WHEN 'desc_es' THEN 'description' WHEN 'details_es' THEN 'details'
                     END
-                WHERE q.run_id=? AND q.status='COMPLETED'""", (self._translation_source_run_id(),)).fetchall()
+                WHERE q.run_id=? AND q.status='COMPLETED' ORDER BY r.revision_id""", (self._translation_source_run_id(),)).fetchall()
+        exact_policy = self.production_primary and (self.cfg.get('sqlite_backup_v1') or {}).get('exact_daily_replay') is True
+        if exact_policy and self.allow_high_risk_auto_approval:
+            raise ValueError('REGISTRY_POLICY_HIGH_RISK_AUTO_FORBIDDEN')
         for row in rows:
             ready = bool(self.context.source_ready and self.context.source_commit_id
                          and str(row[5] or "").upper() == "PASS"
@@ -797,11 +905,29 @@ class WorkflowV2Runner:
                 "REVIEW_REQUIRED"
             )
             decisions.append({"decision_id": f"{row[3]}:QWEN_AUTO_VALIDATE_V1", "revision_id": row[3], "unit_id": row[2], "sku": row[0], "field": row[1], "fields": [row[1]], "decision": decision, "policy_id": "QWEN_AUTO_VALIDATE_V1", "policy_version": "QWEN_AUTO_VALIDATE_V1", "source_hash": row[4], "qa_status": row[5], "canonical_qa_status": row[6], "rules_passed": ["SOURCE_READY", "FACT_COMMITTED", "TYPED_QA_PASS", "CANONICAL_QA_PASS" if str(row[6]).upper() == "PASS" else "CANONICAL_QA_NOT_REQUIRED"], "rules_failed": [] if ready else ["AUTO_POLICY_GATE"]})
+            if exact_policy:
+                decisions[-1]['target_hash'] = row[9]
             if human_approved:
                 decisions[-1]["rules_passed"].append("HUMAN_APPROVAL_PRESENT")
-            self.translation_runtime.registry.record_policy_decision(str(row[3]), decision=decision, policy_id="QWEN_AUTO_VALIDATE_V1", policy_version="QWEN_AUTO_VALIDATE_V1", evidence={"sku": row[0], "field": row[1], "source_hash": row[4], "qa_status": row[5], "canonical_qa_status": row[6], "review_status": row[7], "decision_id": f"{row[3]}:QWEN_AUTO_VALIDATE_V1"})
-            if decision == "AUTO_VALIDATED":
-                self.translation_runtime.registry.approve_revision(str(row[3]), actor="human:workflow-v2-auto-policy")
+            if not exact_policy:
+                self.translation_runtime.registry.record_policy_decision(str(row[3]), decision=decision, policy_id="QWEN_AUTO_VALIDATE_V1", policy_version="QWEN_AUTO_VALIDATE_V1", evidence={"sku": row[0], "field": row[1], "source_hash": row[4], "qa_status": row[5], "canonical_qa_status": row[6], "review_status": row[7], "decision_id": f"{row[3]}:QWEN_AUTO_VALIDATE_V1"})
+                if decision == "AUTO_VALIDATED":
+                    self.translation_runtime.registry.approve_revision(str(row[3]), actor="human:workflow-v2-auto-policy")
+        if exact_policy and decisions:
+            from ..operations.registry_approval_batch import run_configured_policy_task
+            from ..operations.storage_foundation import StorageError
+            context = {'source_ready': bool(self.context.source_ready), 'auto_policy': bool(self.auto_policy),
+                       'source_commit_id': self.context.source_commit_id, 'queue_run_id': self._translation_source_run_id()}
+            scope = {'workflow_run_id': self.context.workflow_run_id, 'queue_run_id': context['queue_run_id'],
+                     'revisions': [(item['revision_id'], item['target_hash']) for item in decisions]}
+            task_id = 'workflow-policy-' + hashlib.sha256(json.dumps(scope, sort_keys=True,
+                ensure_ascii=False, separators=(',', ':')).encode('utf8')).hexdigest()
+            result = run_configured_policy_task(self.cfg, self.temp_db,
+                task_id, decisions, context=context)
+            if result['status'] == 'COMMITTED_RECEIPT_PENDING':
+                raise StorageError('REGISTRY_POLICY_RECEIPT_PENDING_RETRY_SAME_TASK')
+            if result['status'] == 'ALREADY_COMMITTED':
+                decisions = result['policy_decisions']
         self.policy_results = decisions
         _write_json(self.directory / "translation_policy.json", self.policy_results); _write_csv(self.directory / "translation_policy.csv", self.policy_results)
         self.context.translation_ready = all(row["decision"] in {"AUTO_VALIDATED", "HUMAN_APPROVED"} for row in self.policy_results)

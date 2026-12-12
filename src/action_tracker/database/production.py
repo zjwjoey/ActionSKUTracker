@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -121,10 +122,24 @@ class ProductionWriter:
 
     def __init__(self, path: Path, *, role: str = "SHADOW", localization_drop_threshold: float = 0.5,
                  authorized_fact_review_service_actors: Iterable[str] = (),
-                 staging: BatchStagingManager | None = None) -> None:
+                 staging: BatchStagingManager | None = None,
+                 atomic_registry: bool = False, registry_baseline: dict | None = None,
+                 replay_registry_delta: dict | None = None, registry_delta_limit: int = 128 * 1024**2) -> None:
         self.path = Path(path)
         self.role = role
         self.staging = staging
+        if atomic_registry and (role != "PRIMARY" or staging is None):
+            raise ProductionDatabaseError("ATOMIC_REGISTRY_REQUIRES_MANAGED_PRIMARY")
+        self.atomic_registry = atomic_registry
+        if (registry_baseline is not None or replay_registry_delta is not None) and not atomic_registry:
+            raise ProductionDatabaseError('REGISTRY_DELTA_REQUIRES_ATOMIC_REGISTRY')
+        if registry_baseline is not None and replay_registry_delta is not None:
+            raise ProductionDatabaseError('REGISTRY_DELTA_SOURCE_AMBIGUOUS')
+        if type(registry_delta_limit) is not int or registry_delta_limit < 1:
+            raise ProductionDatabaseError('REGISTRY_DELTA_LIMIT_INVALID')
+        self.registry_baseline = registry_baseline
+        self.replay_registry_delta = replay_registry_delta
+        self.registry_delta_limit = registry_delta_limit
         self.localization_drop_threshold = float(localization_drop_threshold)
         self.fact_review_service_actors = tuple(str(actor).strip() for actor in authorized_fact_review_service_actors)
         if any(not actor.startswith('service:') or '*' in actor for actor in self.fact_review_service_actors):
@@ -168,6 +183,10 @@ class ProductionWriter:
             raise ProductionDatabaseError("DB_COMMIT_RUN_ID_OR_DATE_MISSING")
         now = datetime.now(timezone.utc).isoformat()
         commit_id = f"{bundle.observation_date}_{bundle.run_id}_{bundle.resolved_hash()[:12]}"
+        registry = None
+        if self.atomic_registry:
+            from ..localization.registry.repository import LocalizationRegistry
+            registry = LocalizationRegistry(self.path, role=self.role)
         with connect(self.path) as db:
             self._check_identity(db)
             try:
@@ -199,31 +218,56 @@ class ProductionWriter:
                 self._validate_localization_coverage(db, bundle)
                 batch = None
                 if self.staging is not None:
-                    batch = self.staging.stage(
-                        batch_id=bundle.run_id, source_type="COMMIT_BUNDLE",
-                        base_commit_id=bundle.base_commit_id or "",
-                        payload={"bundle": asdict(bundle), "recovery_format": 2},
-                        qa_evidence={"qa_state": bundle.qa_state, "run_report": bundle.run_record,
-                                     "collection_metrics": [dict(row) for row in db.execute(
-                                         "SELECT * FROM collection_quality_metrics WHERE run_id=? "
-                                         "ORDER BY metric_name,metric_scope", (bundle.run_id,)
-                                     )] if bundle.requires_collection_integrity else []},
-                        source_manifest={"snapshot": bundle.snapshot_path, "snapshot_hash": bundle.snapshot_hash,
-                                         "bundle_hash": bundle.resolved_hash()},
-                    )
+                    stage_payload = {"bundle": asdict(bundle), "recovery_format": 2}
+                    with tempfile.TemporaryDirectory(prefix='action-registry-delta-') as scratch:
+                        attachments = {}
+                        if self.atomic_registry:
+                            stage_payload = {"bundle": asdict(bundle), "recovery_format": 4}
+                            if self.registry_baseline is None:
+                                from ..operations.registry_state_fingerprint import registry_state_fingerprint
+                                stage_payload['registry_prestate'] = registry_state_fingerprint(db)
+                        if self.registry_baseline is not None:
+                            from ..operations.registry_delta import write_registry_delta
+                            from ..operations.storage_foundation import read_database
+                            delta_path = Path(scratch) / 'registry-delta.jsonl'
+                            with read_database(Path(self.registry_baseline['path']), immutable=True) as base:
+                                base.execute('BEGIN')
+                                delta = write_registry_delta(base, db, delta_path, max_bytes=self.registry_delta_limit)
+                            stage_payload['registry_prestate'] = delta['target']
+                            descriptor = {'sha256': delta['sha256'], 'size_bytes': delta['size_bytes'],
+                                          'changed_rows': delta['changed_rows'],
+                                          'base_backup_id': self.registry_baseline['backup_id'],
+                                          'base_backup_sha256': self.registry_baseline['file_sha256']}
+                            stage_payload.update(recovery_format=5, registry_delta=descriptor)
+                            attachments[delta['sha256']] = delta_path
+                        elif self.replay_registry_delta is not None:
+                            descriptor = self.replay_registry_delta['descriptor']
+                            stage_payload.update(recovery_format=5, registry_delta=descriptor)
+                            attachments[descriptor['sha256']] = Path(self.replay_registry_delta['path'])
+                        batch = self.staging.stage(
+                            batch_id=bundle.run_id, source_type="COMMIT_BUNDLE",
+                            base_commit_id=bundle.base_commit_id or "", payload=stage_payload,
+                            qa_evidence={"qa_state": bundle.qa_state, "run_report": bundle.run_record,
+                                         "collection_metrics": [dict(row) for row in db.execute(
+                                             "SELECT * FROM collection_quality_metrics WHERE run_id=? "
+                                             "ORDER BY metric_name,metric_scope", (bundle.run_id,)
+                                         )] if bundle.requires_collection_integrity else []},
+                            source_manifest={"snapshot": bundle.snapshot_path, "snapshot_hash": bundle.snapshot_hash,
+                                             "bundle_hash": bundle.resolved_hash()}, attachments=attachments,
+                        )
                     now = batch.created_at_utc
                 self._insert_run(db, bundle, now)
                 self._upsert_products(db, bundle.current_products, commit_id, now)
                 self._upsert_localizations(db, bundle.localization_updates, commit_id, now)
                 if not bundle.run_record.get("dry_run"):
-                    self._record_detail_success(db, bundle.current_products, bundle.run_id)
+                    self._record_detail_success(db, bundle.current_products, bundle.run_id, now=now)
                 self._enqueue_missing_categories(db, bundle.localization_updates, bundle.current_products, now)
                 self._insert_source_fact_versions(db, bundle.source_fact_versions, now)
                 self._insert_observations(db, bundle.observations)
                 self._upsert_lifecycle(db, bundle.lifecycle_updates, now)
                 self._insert_prices(db, bundle.price_events, bundle.run_id)
                 self._insert_events(db, bundle.event_events, bundle.run_id)
-                self._insert_reviews(db, bundle.review_rows, bundle.run_id)
+                self._insert_reviews(db, bundle.review_rows, bundle.run_id, now=now)
                 db.execute(
                     "INSERT INTO run_evidence(run_id,snapshot_path,snapshot_hash,evidence_json) VALUES(?,?,?,?)",
                     (bundle.run_id, bundle.snapshot_path, bundle.snapshot_hash, json.dumps(bundle.run_record, ensure_ascii=False, sort_keys=True, default=str)),
@@ -240,6 +284,13 @@ class ProductionWriter:
                 # projection must never be rebuilt over the newer facts.
                 supersede_older_export_sync(db, commit_id)
                 self._validate_transaction(db, bundle, commit_id)
+                if registry is not None:
+                    from ..operations.registry import committed_registry_records
+                    records = committed_registry_records(
+                        {"storage": {"db_path": self.path.resolve()}}, source_run_id=bundle.run_id,
+                        fact_commit_id=commit_id, business_date=bundle.observation_date, transaction=db)
+                    registry.ingest_records(records, source_run_id=bundle.run_id,
+                        observed_at=bundle.observation_date, replay_timestamp=now, transaction=db)
                 commit_staged_transaction(db, batch, commit_id)
             except Exception:
                 db.rollback()
@@ -579,14 +630,15 @@ class ProductionWriter:
         )
 
     @staticmethod
-    def _record_detail_success(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], run_id: str) -> None:
+    def _record_detail_success(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], run_id: str, *, now: str | None = None) -> None:
         """Persist only actual successful detail evidence in the fact transaction."""
         for row in rows:
             sku = str(row.get("official_sku") or row.get("sku") or "")
             if row.get("detail_status") in {"PENDING", "ACCESS_INTERRUPTED"}:
-                db.execute("""INSERT INTO product_detail_state(official_sku,detail_status,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
+                timestamp = datetime.fromisoformat(now).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S') if now else datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+                db.execute("""INSERT INTO product_detail_state(official_sku,detail_status,updated_at) VALUES(?,?,?)
                     ON CONFLICT(official_sku) DO UPDATE SET detail_status=excluded.detail_status,updated_at=excluded.updated_at""",
-                           (sku, row["detail_status"]))
+                           (sku, row["detail_status"], timestamp))
                 continue
             if row.get("detail_fields_source") != "DETAIL_CURRENT_RUN" or row.get("detail_status") != "COMPLETE":
                 continue
@@ -1013,9 +1065,10 @@ class ProductionWriter:
             )
 
     @staticmethod
-    def _insert_reviews(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], run_id: str) -> None:
+    def _insert_reviews(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], run_id: str, *, now: str) -> None:
         # Keep the dedicated V2 review table as the source of truth, while also
         # retaining the legacy sync_queue copy for older operational tooling.
+        timestamp = datetime.fromisoformat(now).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
         for r in rows:
             payload = {**r, "run_id": run_id}
             review_id = str(r.get("review_id") or _event_key(run_id, r, "review"))
@@ -1023,11 +1076,11 @@ class ProductionWriter:
             issue_type = str(r.get("问题类型") or r.get("issue_type") or "DATA_INCONSISTENCY")
             db.execute(
                 """INSERT OR IGNORE INTO reviews(review_id,run_id,entity_id,issue_type,evidence,suggested_action,status,created_at,updated_at)
-                   VALUES(?,?,?,?,?,?, 'PENDING',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+                   VALUES(?,?,?,?,?,?, 'PENDING',?,?)""",
                 (review_id, run_id, entity_id, issue_type,
-                 r.get("证据") or r.get("evidence"), r.get("建议动作") or r.get("suggested_action")),
+                 r.get("证据") or r.get("evidence"), r.get("建议动作") or r.get("suggested_action"), timestamp, timestamp),
             )
-            db.execute("INSERT INTO sync_queue(entity_type,entity_id,action,status) VALUES(?,?,?, 'PENDING')", ("review", review_id, json.dumps(payload, ensure_ascii=False, default=str)))
+            db.execute("INSERT INTO sync_queue(entity_type,entity_id,action,status,created_at) VALUES(?,?,?, 'PENDING',?)", ("review", review_id, json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), timestamp))
 
     @staticmethod
     def _validate_transaction(db: sqlite3.Connection, bundle: CommitBundle, commit_id: str) -> None:
@@ -1581,7 +1634,7 @@ def apply_detail_corrections(
                     batch_id=batch_id, source_type="DETAIL_CORRECTION", base_commit_id=baseline_head_id,
                     payload={"parent_run_id": parent_run_id, "details_by_sku": details_by_sku,
                              "mode": mode, "source_run_date": source_run_date,
-                             "detail_verified_at": dict(detail_verified_at or {})},
+                             "detail_verified_at": dict(detail_verified_at or {}), "recovery_format": 2},
                     qa_evidence={"state": "PASS", "affected_fields": payload["affected_fields"]},
                     source_manifest={"parent_run_id": parent_run_id, "capture_hash": bundle_hash},
                 )
@@ -1603,6 +1656,7 @@ def apply_detail_corrections(
             )
             db.execute("INSERT INTO export_sync(commit_id,status) VALUES(?, 'PENDING')", (correction_commit_id,))
             supersede_older_export_sync(db, correction_commit_id)
+            stable_time = datetime.fromisoformat(started_at).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
             for item in pending:
                 sku = item["sku"]
@@ -1612,26 +1666,26 @@ def apply_detail_corrections(
                 changes = item["changes"]
                 for field, table, old, value in changes:
                     if table == "products":
-                        db.execute(f"UPDATE products SET {_DETAIL_CORRECTION_FIELDS[field][1]}=?,updated_at=CURRENT_TIMESTAMP WHERE official_sku=?", (value, sku))
+                        db.execute(f"UPDATE products SET {_DETAIL_CORRECTION_FIELDS[field][1]}=?,updated_at=? WHERE official_sku=?", (value, stable_time, sku))
                         if field == "name_es":
                             # The product convenience column and the ES
                             # localization are one official fact and must not
                             # diverge after a Detail correction.
-                            db.execute("UPDATE product_localizations SET name=?,updated_at=CURRENT_TIMESTAMP,last_commit_id=?,applied_commit_id=? WHERE official_sku=? AND language='es'", (value, correction_commit_id, correction_commit_id, sku))
+                            db.execute("UPDATE product_localizations SET name=?,updated_at=?,last_commit_id=?,applied_commit_id=? WHERE official_sku=? AND language='es'", (value, stable_time, correction_commit_id, correction_commit_id, sku))
                     else:
-                        db.execute(f"UPDATE product_localizations SET {_DETAIL_CORRECTION_FIELDS[field][1]}=?,updated_at=CURRENT_TIMESTAMP,last_commit_id=?,applied_commit_id=? WHERE official_sku=? AND language='es'", (value, correction_commit_id, correction_commit_id, sku))
+                        db.execute(f"UPDATE product_localizations SET {_DETAIL_CORRECTION_FIELDS[field][1]}=?,updated_at=?,last_commit_id=?,applied_commit_id=? WHERE official_sku=? AND language='es'", (value, stable_time, correction_commit_id, correction_commit_id, sku))
                 fact_hash = localization_source_hash(after)
-                db.execute("UPDATE products SET source_hash=?,updated_at=CURRENT_TIMESTAMP WHERE official_sku=?", (fact_hash, sku))
-                db.execute("UPDATE product_localizations SET source_hash=?,last_commit_id=?,applied_commit_id=?,freshness_status='CURRENT',updated_at=CURRENT_TIMESTAMP WHERE official_sku=? AND language='es'", (fact_hash, correction_commit_id, correction_commit_id, sku))
+                db.execute("UPDATE products SET source_hash=?,updated_at=? WHERE official_sku=?", (fact_hash, stable_time, sku))
+                db.execute("UPDATE product_localizations SET source_hash=?,last_commit_id=?,applied_commit_id=?,freshness_status='CURRENT',updated_at=? WHERE official_sku=? AND language='es'", (fact_hash, correction_commit_id, correction_commit_id, stable_time, sku))
                 text_changed = any(field in {"name_es", "cat1_es", "cat2_es", "spec_es", "desc_es", "details_es"} for field, _table, _old, _value in changes)
                 if text_changed:
                     # Chinese content was not regenerated by this operation;
                     # retain its old provenance and explicitly mark it stale.
-                    db.execute("UPDATE product_localizations SET freshness_status='STALE',updated_at=CURRENT_TIMESTAMP WHERE official_sku=? AND language='zh'", (sku,))
+                    db.execute("UPDATE product_localizations SET freshness_status='STALE',updated_at=? WHERE official_sku=? AND language='zh'", (stable_time, sku))
                 for field, _table, old, value in changes:
                     db.execute(
-                        "INSERT INTO detail_corrections(correction_id,parent_run_id,official_sku,field_name,old_value,new_value,mode,source_hash) VALUES(?,?,?,?,?,?,?,?)",
-                        (uuid.uuid4().hex, parent_run_id, sku, field, None if old is None else str(old), str(value), mode, fact_hash),
+                        "INSERT INTO detail_corrections(correction_id,parent_run_id,official_sku,field_name,old_value,new_value,mode,source_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        ((uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(["action-detail-v2", batch.batch_id, sku, field], ensure_ascii=False)).hex if batch else uuid.uuid4().hex), parent_run_id, sku, field, None if old is None else str(old), str(value), mode, fact_hash, stable_time),
                     )
                 if content_hash(before) != content_hash(after):
                     event = {
@@ -1652,7 +1706,7 @@ def apply_detail_corrections(
                 row = db.execute("SELECT name,cat1,cat2,spec,description,details FROM product_localizations WHERE official_sku=? AND language='es'", (sku,)).fetchone()
                 verified_rows.append({"sku": sku, **dict(zip(("name_es", "cat1_es", "cat2_es", "spec_es", "desc_es", "details_es"), row)),
                                       "detail_fields_source": "DETAIL_CURRENT_RUN", "detail_status": "COMPLETE", "detail_last_success_at": stamp})
-            ProductionWriter._record_detail_success(db, verified_rows, correction_run_id)
+            ProductionWriter._record_detail_success(db, verified_rows, correction_run_id, now=started_at)
             db.execute("UPDATE commit_batches SET event_count=? WHERE commit_id=?", (content_events, correction_commit_id))
             commit_staged_transaction(db, batch, correction_commit_id)
         except Exception:
@@ -1942,11 +1996,16 @@ def mark_export_sync(path: Path, commit_id: str, *, master: Path, known: Path, o
     from .connection import connect
 
     with connect(Path(path)) as db:
-        current = db.execute("SELECT status FROM export_sync WHERE commit_id=?", (commit_id,)).fetchone()
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT * FROM export_sync WHERE commit_id=?", (commit_id,)).fetchone()
         if current is None:
             raise ProductionDatabaseError("EXPORT_SYNC_COMMIT_MISSING")
-        if str(current[0]) == "SUPERSEDED":
+        if str(current["status"]) == "SUPERSEDED":
             raise ProductionDatabaseError("EXPORT_SYNC_COMMIT_SUPERSEDED")
+        if (status == "SUCCESS" and current["status"] == "SUCCESS" and current["error"] is None and
+            all(current[name + "_status"] == "SUCCESS" and current[name + "_sha256"] == hashes[name]
+                for name in files)):
+            return {"commit_id": commit_id, "status": status, "missing": missing, "hashes": hashes}
         db.execute(
             "UPDATE export_sync SET master_status=?,known_status=?,offline_status=?,master_sha256=?,known_sha256=?,offline_sha256=?,last_attempt_at=CURRENT_TIMESTAMP,error=?,status=? WHERE commit_id=?",
             ("SUCCESS" if "master" not in missing else "PENDING",

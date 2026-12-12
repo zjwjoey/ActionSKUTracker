@@ -217,6 +217,9 @@ class QwenMTCompatibleProvider:
         """
         return self._qwen_provider().translate(request)
 
+    def translate_once(self, request: TranslationRequest):
+        return self._qwen_provider().translate_once(request)
+
     def complete(self, source: SourceFacts, requested_fields: tuple[str, ...]) -> Mapping[str, Any]:
         source_fields = {canonical: getattr(source, CANONICAL_TO_SOURCE[canonical], "") for canonical in requested_fields if canonical in CANONICAL_TO_SOURCE}
         source_hash_value = source_hash(source.as_record())

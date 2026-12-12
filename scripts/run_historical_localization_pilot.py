@@ -253,7 +253,17 @@ def main():
         elif ready: grant_path.write_text(json.dumps(grant, ensure_ascii=False, indent=2), encoding="utf-8")
         result = {"status": "NO_OP", "applied_fields": 0}
         if ready:
-            for revision in ready: runtime.registry.approve_revision_delegated(revision, actor=ACTOR, grant=grant)
+            exact_replay = (cfg.get('sqlite_backup_v1') or {}).get('exact_daily_replay', False)
+            if type(exact_replay) is not bool:
+                raise ValueError('EXACT_DAILY_REPLAY_POLICY_INVALID')
+            if exact_replay:
+                from action_tracker.operations.registry_approval_batch import run_configured_delegated_task
+                approval = run_configured_delegated_task(cfg, args.database, 'historical-approval:' + args.batch_id,
+                                                          ready, actor=ACTOR, grant=grant)
+                if approval['status'] == 'COMMITTED_RECEIPT_PENDING':
+                    raise ValueError('HISTORICAL_APPROVAL_COMMITTED_RECEIPT_PENDING')
+            else:
+                for revision in ready: runtime.registry.approve_revision_delegated(revision, actor=ACTOR, grant=grant)
             head = repo.current_head()
             staged = KnowledgeStore(args.database, role="PRIMARY").stage_approved_registry_patches(
                 expected_base_commit_id=head, actor=ACTOR, revision_ids=ready,

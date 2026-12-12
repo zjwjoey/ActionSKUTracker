@@ -27,7 +27,7 @@ def test_new_product_creation_time_uses_batch_timestamp_and_existing_time_is_pre
         assert db.execute('select created_at from products where official_sku=?',('1001',)).fetchone()[0]=='2026-12-11 04:29:36'
 
 
-def test_new_product_replay_preserves_exact_products_fingerprint(tmp_path):
+def test_daily_replay_refuses_success_without_registry_evidence(tmp_path):
     path=tmp_path/'primary.sqlite3'
     writer=ProductionWriter(path,role='PRIMARY')
     baseline=writer.commit(CommitBundle(run_id='base',observation_date='2026-12-10',qa_state='PASS',
@@ -39,12 +39,13 @@ def test_new_product_replay_preserves_exact_products_fingerprint(tmp_path):
     staging=BatchStagingManager(manager.root/'batches')
     current=ProductionWriter(path,role='PRIMARY',staging=staging).commit(CommitBundle(
         run_id='new-product',observation_date='2026-12-11',qa_state='PASS',base_commit_id=baseline,
-        current_products=({'sku':'1002','canonical_id':'c2','status':'CURRENT'},)))
+        current_products=({'sku':'1002','canonical_id':'c2','status':'CURRENT','detail_status':'PENDING'},),
+        review_rows=({'sku':'1002','issue_type':'CHECK','evidence':'test'},)))
     staged=staging.read('new-product')
     assert json.loads((staged.directory/'payload.json').read_text(encoding='utf8'))['recovery_format']==2
-    result=BatchRecovery(BackupRestoreManager(manager,tmp_path/'restore'),staging).restore_and_replay('candidate.sqlite3')
-    assert result['latest_commit_id']==current
-    assert result['critical_fingerprints']['products']==critical_fingerprints(path,immutable=False)['products']
+    with pytest.raises(StorageError,match='RECOVERY_DAILY_REGISTRY_EVIDENCE_INCOMPLETE'):
+        BatchRecovery(BackupRestoreManager(manager,tmp_path/'restore'),staging).restore_and_replay('candidate.sqlite3')
+    assert not (tmp_path/'restore'/'candidate.sqlite3').exists()
 
 
 def test_legacy_bundle_is_blocked_before_replay(tmp_path):

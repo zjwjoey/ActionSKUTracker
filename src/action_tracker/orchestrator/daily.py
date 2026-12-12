@@ -970,7 +970,7 @@ def _commit_phase(
         try:
             from dataclasses import replace
             from ..database.integration import regenerate_compatibility_exports
-            from ..operations.registry import committed_registry_records, record_registry_status
+            from ..operations.registry import committed_atomic_registry_status, committed_registry_records, record_registry_status
             from ..localization.registry.repository import LocalizationRegistry
             bundle = build_daily_bundle(
                 run_id=run_id, observation_date=run_date, qa_state=run_log_row['QA状态'],
@@ -989,10 +989,14 @@ def _commit_phase(
         if bool((cfg.get('localization') or {}).get('registry_enabled', True)):
             registry = None
             try:
-                records = committed_registry_records(cfg, source_run_id=run_id,
-                    fact_commit_id=commit_id, business_date=run_date)
-                registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
-                result = {**registry.ingest_records(records, source_run_id=run_id, observed_at=run_date), 'status': 'SUCCESS'}
+                if (cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay") is True:
+                    result = committed_atomic_registry_status(cfg, source_run_id=run_id,
+                        fact_commit_id=commit_id, business_date=run_date)
+                else:
+                    records = committed_registry_records(cfg, source_run_id=run_id,
+                        fact_commit_id=commit_id, business_date=run_date)
+                    registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
+                    result = {**registry.ingest_records(records, source_run_id=run_id, observed_at=run_date), 'status': 'SUCCESS'}
             except Exception as exc:
                 result = {'status': 'FAILED', 'error': f'{type(exc).__name__}: {exc}'}
             finally:
@@ -1128,12 +1132,16 @@ def _commit_phase(
             registry = None
             try:
                 from ..localization.registry.repository import LocalizationRegistry
-                from ..operations.registry import committed_registry_records
-                records = committed_registry_records(cfg, source_run_id=run_id,
-                    fact_commit_id=diagnostics['commit_id'], business_date=run_date)
-                registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
-                registry_result = registry.ingest_records(records, source_run_id=run_id, observed_at=run_date)
-                diagnostics["translation_registry"] = {**registry_result, "status": "SUCCESS", "production_writes": False}
+                from ..operations.registry import committed_atomic_registry_status, committed_registry_records
+                if (cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay") is True:
+                    diagnostics["translation_registry"] = committed_atomic_registry_status(cfg, source_run_id=run_id,
+                        fact_commit_id=diagnostics["commit_id"], business_date=run_date)
+                else:
+                    records = committed_registry_records(cfg, source_run_id=run_id,
+                        fact_commit_id=diagnostics['commit_id'], business_date=run_date)
+                    registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
+                    registry_result = registry.ingest_records(records, source_run_id=run_id, observed_at=run_date)
+                    diagnostics["translation_registry"] = {**registry_result, "status": "SUCCESS", "production_writes": False}
             except Exception as exc:
                 diagnostics["translation_registry"] = {"status": "FAILED", "error": f"{type(exc).__name__}: {exc}"}
             finally:
