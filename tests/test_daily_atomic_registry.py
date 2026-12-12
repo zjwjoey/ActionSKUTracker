@@ -169,7 +169,9 @@ def test_daily_entry_captures_projection_evidence_and_retries_after_failure(tmp_
         assert dict(db.execute("SELECT * FROM export_sync WHERE commit_id=?", (head,)).fetchone()) == before
 
 
-def test_experimental_recovery_requires_evidence_and_restores_full_candidate(tmp_path, monkeypatch):
+def test_configured_cli_recovery_requires_evidence_and_restores_full_candidate(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from action_tracker.operations import sqlite_backup_cli
     from action_tracker.operations.registry import committed_registry_records
     from action_tracker.operations.registry_approval_batch import run_configured_ingest_task
 
@@ -181,14 +183,21 @@ def test_experimental_recovery_requires_evidence_and_restores_full_candidate(tmp
         initialize_storage_ledger(db)
     archive = tmp_path / "archive"
     manager = BackupManager(path, archive, reserve_bytes=0)
-    manager.run(date(2026, 8, 30))
+    projections = {"master": cfg["paths"]["master"], "known": cfg["paths"]["state"] / "known_skus.csv",
+                   "offline": cfg["paths"]["state"] / "offline_skus.csv"}
+    for file in projections.values():
+        file.write_bytes(file.name.encode())
+    mark_export_sync(path, baseline, **projections)
+    backup = manager.run(date(2026, 8, 30))
+    ProjectionCompanion(path, archive, projections)(backup)
     cfg["sqlite_backup_v1"] = {"enabled": True, "source_db": str(path),
-        "archive_root": str(archive), "exact_daily_replay": True}
+        "archive_root": str(archive), "restore_root": str(tmp_path / "restore"),
+        "exact_daily_replay": True, "preserve_projection_materials": True}
     head = commit_daily_bundle(cfg, replace(_bundle(cfg, run_id="daily-entry"), base_commit_id=baseline))
     staging = BatchStagingManager(archive / "batches")
-    restore = BackupRestoreManager(manager, tmp_path / "restore")
-    recovery = BatchRecovery(restore, staging, experimental_daily_replay=True)
-    assert recovery.plan()["status"] == "REVIEW_REQUIRED"
+    plan_args = Namespace(config=None, backup_id=None, backup_action="recovery-plan")
+    monkeypatch.setattr(sqlite_backup_cli, "load_settings", lambda **kwargs: cfg)
+    assert sqlite_backup_cli.run_command(plan_args)["status"] == "REVIEW_REQUIRED"
     for file in (cfg["paths"]["master"], cfg["paths"]["state"] / "known_skus.csv",
                  cfg["paths"]["state"] / "offline_skus.csv"):
         file.write_bytes(file.name.encode())
@@ -200,9 +209,14 @@ def test_experimental_recovery_requires_evidence_and_restores_full_candidate(tmp
                "source_run_id": source_run, "observed_at": day, "records": records}
     ingest = run_configured_ingest_task(cfg, path, "workflow-ingest-after-daily", request)
     assert ingest["status"] == "COMMITTED"
-    assert BatchRecovery(restore, staging).plan()["status"] == "REVIEW_REQUIRED"
-    assert recovery.plan()["status"] == "READY"
-    result = recovery.restore_and_replay("candidate.sqlite3")
+    cfg["sqlite_backup_v1"]["exact_daily_replay"] = False
+    assert sqlite_backup_cli.run_command(plan_args)["status"] == "REVIEW_REQUIRED"
+    cfg["sqlite_backup_v1"]["exact_daily_replay"] = True
+    assert sqlite_backup_cli.run_command(plan_args)["status"] == "READY"
+    restore_args = Namespace(config=None, backup_id=None, backup_action="restore-replay", name="candidate.sqlite3")
+    result = sqlite_backup_cli.run_command(restore_args)
+    assert result["projection_companion_scope"] == "BASELINE_ONLY_REVIEW_AFTER_REPLAY"
+    assert result["projection_companion"]["commit_id"] == baseline
     assert result["approval_tasks"] == ["workflow-ingest-after-daily"]
     assert result["latest_commit_id"] == head
     assert result["projections"]["status"] == "ISOLATED_PROJECTION_EVIDENCE_RESTORED"

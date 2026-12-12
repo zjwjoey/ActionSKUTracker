@@ -53,6 +53,9 @@ def run_command(args) -> dict:
     if staging is None:
         raise StorageError("STORAGE_V1_NOT_ENABLED")
     policy = cfg["sqlite_backup_v1"]
+    exact_replay = policy.get("exact_daily_replay", False)
+    if type(exact_replay) is not bool:
+        raise StorageError("EXACT_DAILY_REPLAY_POLICY_INVALID")
     companion = None
     if type(policy.get("preserve_projection_materials", False)) is not bool:
         raise StorageError("PROJECTION_POLICY_INVALID")
@@ -102,8 +105,9 @@ def run_command(args) -> dict:
                 restore, name=args.name, expected_head=args.expected_head, affected_run=args.affected_run,
                 trusted_snapshot=args.trusted_snapshot, reason=args.reason,
             )
+        recovery = BatchRecovery(restore, staging, experimental_daily_replay=exact_replay)
         if command == "recovery-plan":
-            return BatchRecovery(restore, staging).plan(backup_id=args.backup_id)
+            return recovery.plan(backup_id=args.backup_id)
         companion_manifest = None
         if companion is not None and command in {"restore-preview", "restore", "restore-replay"}:
             retained = manager._current()
@@ -112,7 +116,7 @@ def run_command(args) -> dict:
                 raise StorageError("BACKUP_NOT_RETAINED")
             companion_manifest = companion.verify(manager.verify(selected))
         if command == "restore-replay":
-            result = BatchRecovery(restore, staging).restore_and_replay(
+            result = recovery.restore_and_replay(
                 args.name, backup_id=selected if companion_manifest is not None else args.backup_id)
             if companion_manifest is not None:
                 result["projection_companion"] = companion_manifest
