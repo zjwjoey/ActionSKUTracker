@@ -256,12 +256,30 @@ def test_policy_review_can_be_reevaluated_after_human_approval(tmp_path):
         assert db.execute('SELECT review_status FROM translation_revisions WHERE revision_id=?', (revision,)).fetchone()[0] == 'APPROVED'
 
 
-def test_production_exact_mode_blocks_unprotected_candidate_generation():
+def test_production_exact_mode_blocks_unprotected_candidate_generation(tmp_path, monkeypatch):
+    from action_tracker.operations import candidate_batch_worker
+    from action_tracker.workflow_v2.contracts import StageResult, WorkflowContext
     from action_tracker.workflow_v2.runner import WorkflowV2Runner
-    runner = WorkflowV2Runner.__new__(WorkflowV2Runner)
-    runner.production_primary = True
-    runner.cfg = {'sqlite_backup_v1': {'exact_daily_replay': True}}
-    runner.translation_plan = [{'fixture': True}]
-    runner.auto_translation = True
-    with pytest.raises(StorageError, match='CANDIDATE_RECOVERY_NOT_IMPLEMENTED'):
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a candidate path ran without a durable ingest receipt")
+
+    context = WorkflowContext(workflow_run_id="guard", business_date="2026-12-12",
+        started_at="2026-12-12T00:00:00Z", source_ready=True,
+        source_commit_id="fixture-commit", collection_run_id="fixture-daily")
+    provider = SimpleNamespace(translate=forbidden)
+    resolver = SimpleNamespace(provider=provider)
+    worker = SimpleNamespace(resolver=resolver, process_once=forbidden)
+    runner = WorkflowV2Runner(root=tmp_path, context=context, production_mode=True,
+        auto_translation=True, provider=provider,
+        cfg={"sqlite_backup_v1": {"exact_daily_replay": True}})
+    runner.translation_runtime = SimpleNamespace(provider=provider, resolver=resolver, worker=worker)
+    runner.translation_plan = [{"fixture": True}]
+    runner.stages["REGISTRY_INGEST"] = StageResult("PASS")
+    monkeypatch.setattr(runner, "_registry_ingest", lambda: StageResult("PASS"))
+    monkeypatch.setattr(candidate_batch_worker, "process_claimed_provider_batch", forbidden)
+
+    with pytest.raises(StorageError, match="WORKFLOW_TRANSLATION_INGEST_RECEIPT_REQUIRED"):
         runner._qwen_translate()
+    assert not (runner.directory / "translation_claim.json").exists()
+    assert not runner.temp_db.exists()
