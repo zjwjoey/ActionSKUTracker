@@ -47,7 +47,8 @@ def audit_current(cfg: Mapping[str, Any], *, run_id: str | None = None, records:
         if records is not None or (run_id is not None and run_id != proof["run_id"]):
             raise ValueError("FILE_LOCALIZATION_REQUIRES_COMMITTED_CURRENT_SOURCE")
         load_dictionary_context(cfg)
-        run_id = file_commit_id = proof["run_id"]
+        run_id = proof["run_id"]
+        file_commit_id = proof.get("generation_id", run_id)
         records = [{**row, "source_run_id": run_id, "source_commit_id": file_commit_id}
                    for row in load_current(generation / "Action_Master.xlsx").values()]
         # Expose workbook text for review without promoting it to an approval.

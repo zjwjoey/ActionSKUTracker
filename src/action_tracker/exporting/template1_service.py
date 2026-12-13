@@ -1,10 +1,12 @@
 """Template 1 编排：历史 Presence union + 今日 ES/ZH 两张清单。"""
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import hashlib
 import json
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,7 @@ import openpyxl
 
 from .dictionary_join import load_dictionary_context
 from .repair import ExportRepairEngine
-from .history import HistoryExportError, build_presence_rows, load_presence_history
+from .history import HistoryExportError, HistorySourceStat, PresenceHistory, build_presence_rows, load_presence_history
 from .service import (
     ExportValidationError,
     ExportSource,
@@ -39,6 +41,33 @@ from .service import (
 from .template1 import CATALOG_HEADERS, HISTORY_HEADERS, TEMPLATE1_VERSION, verify_template1_xlsx, write_template1_xlsx
 
 
+def _attach_file_current_observation(history: PresenceHistory, source: ExportSource) -> PresenceHistory:
+    """Add Template 1's today column with evidence independent of weekly catalogs."""
+    date = source.export_date
+    if source.kind != "FILE_CURRENT" or not history.strict_weekly or date in history.dates:
+        return history
+    if source.directory is None:
+        raise HistoryExportError("TEMPLATE1_CURRENT_OBSERVATION_MISSING")
+    path = source.directory / "products_normalized.csv"
+    report = json.loads((source.directory / "run_report.json").read_text(encoding="utf-8"))
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        observed = [str(row.get("sku") or "").strip() for row in csv.DictReader(file)]
+    ids = set(observed)
+    proof_counts = ("today_sku", "sitemap_sku_count", "listing_sku_count", "both_sources_count")
+    if (not ids or "" in ids or len(ids) != len(observed) or ids != {str(row.get("sku") or "") for row in source.records}
+            or report.get("qa_state") != "PASS" or report.get("observation_complete") is not True
+            or report.get("presence_mode") != "FULL" or report.get("presence_access_state") != "NORMAL"
+            or any(report.get(key) != len(ids) for key in proof_counts)):
+        raise HistoryExportError(f"TEMPLATE1_CURRENT_OBSERVATION_INCOMPLETE: {date}")
+    presence = {sku: {**cells, date: int(sku in ids)} for sku, cells in history.presence_by_sku.items()}
+    for sku in ids - history.excluded_skus - presence.keys():
+        presence[sku] = {date: 1}
+    stat = HistorySourceStat(date, str(path), len(ids), len(ids), 0, True, True, True, "A",
+                             f"FILE_DAILY_CURRENT:{source.presence_source_commit_id}")
+    return replace(history, dates=tuple(sorted((*history.dates, date))), presence_by_sku=presence,
+                   source_stats=tuple(sorted((*history.source_stats, stat), key=lambda source_stat: source_stat.date)))
+
+
 def export_template1(
     cfg: dict[str, Any], *, export_date: str, run_id: str | None = None,
     with_images: bool = False, selection_id: str | None = None,
@@ -57,6 +86,8 @@ def export_template1(
         if selection_id and source.kind == "FILE_CURRENT":
             raise ExportValidationError("FILE_EXPORT_SELECTION_REQUIRES_FILE_SELECTION_EVIDENCE")
         history = load_presence_history({**cfg, "history_observation_end_date": export_date})
+        historical_skus = set(history.presence_by_sku)
+        history = _attach_file_current_observation(history, source)
         records = [r for r in source.records if str(r.get("sku") or "") not in history.excluded_skus]
         selection_source_commit_id = None
         if selection_id:
@@ -167,7 +198,7 @@ def export_template1(
         "source_hash": _hash_records(records),
         "history_union_sku_count": len(history_rows),
         "current_valid_sku_count": len(current_skus),
-        "new_sku_count": sum(1 for row in history_rows if row.get(export_date) == 1 and row["编号"] not in history.presence_by_sku),
+        "new_sku_count": sum(1 for row in history_rows if row.get(export_date) == 1 and row["编号"] not in historical_skus),
         "presence_one_count": len(presence_ones),
         "es_sku_count": len(es_rows),
         "zh_sku_count": len(zh_rows),

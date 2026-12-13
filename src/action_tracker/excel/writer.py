@@ -26,6 +26,28 @@ from .reader import ES_MAP, ZH_MAP
 
 log = logging.getLogger(__name__)
 
+
+def write_localization_revision(source: Path, destination: Path, edits: dict[str, dict[str, str]]) -> None:
+    """Write reviewed CURRENT Chinese cells to an unpublished workbook."""
+    workbook = openpyxl.load_workbook(source)
+    try:
+        sheet = workbook["01_SKU_ZH_CURRENT"]
+        columns = {ZH_MAP[cell.value]: cell.column for cell in sheet[1] if cell.value in ZH_MAP}
+        seen = set()
+        for row in range(2, sheet.max_row + 1):
+            sku = str(sheet.cell(row, columns["sku"]).value or "").strip()
+            if sku in edits:
+                if sku in seen:
+                    raise ValueError(f"LOCALIZATION_WORKBOOK_DUPLICATE_SKU:{sku}")
+                seen.add(sku)
+                for key, value in edits[sku].items():
+                    sheet.cell(row, columns[key]).value = value
+        if seen != set(edits):
+            raise ValueError("LOCALIZATION_WORKBOOK_SKU_MISSING")
+        workbook.save(destination)
+    finally:
+        workbook.close()
+
 RUN_LOG_HEADERS = ["Run ID", "运行日期", "开始时间", "结束时间", "Git Commit", "Sitemap SKU数", "Listing SKU数",
                    "ACTIVE", "NEW", "REAPPEARED", "MISSING_FIRST", "MISSING_CONTINUED", "OFFLINE",
                    "PRICE_UP", "PRICE_DOWN", "PROMO_START", "PROMO_END", "NEW_BADGE_ON", "NEW_BADGE_OFF",

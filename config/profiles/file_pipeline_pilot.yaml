@@ -1,5 +1,6 @@
 file_pipeline:
   enabled: true
+  localization_apply_enabled: false
 storage:
   mode: EXCEL_PRIMARY
 sqlite_backup_v1:

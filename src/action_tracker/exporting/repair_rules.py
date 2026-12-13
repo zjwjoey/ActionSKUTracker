@@ -160,8 +160,11 @@ def _remove_brand_numeric_fragments(value: str | None, source: str | None) -> st
 
 
 def repair_title_with_context(value: str | None, source: str | None, *, excluded_tokens: set[str] = ()) -> str | None:
-    text = repair_title(value, source)
     source_text = str(source or "")
+    # The brand phrase is not a source for clothing size. Keep any separate
+    # size token in the source and preserve the stored title for normal QA.
+    source_text = re.sub(r"\bXXL\s+Nutrition\b", "", source_text, flags=re.I)
+    text = repair_title(value, source_text)
     if not text or not source_text:
         return text
     excluded = {str(token).casefold() for token in excluded_tokens}

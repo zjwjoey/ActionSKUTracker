@@ -23,6 +23,8 @@ _FILES = {
 }
 _SNAPSHOT_FILES = ("run_report.json", "qa_report.json", "products_normalized.csv")
 _DELTA_FILE = "sku_delta.csv"
+_APPROVALS_FILE = "localization_approvals.json"
+_PATCH_FILE = "localization_patch.json"
 
 
 def enabled(cfg: dict) -> bool:
@@ -59,7 +61,7 @@ def _json(path: Path) -> dict:
 
 
 def _write_json(path: Path, body: dict) -> None:
-    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temp = path.with_name(f".{uuid.uuid4().hex[:16]}.tmp")
     try:
         with temp.open("x", encoding="utf-8") as f:
             json.dump(body, f, ensure_ascii=False, sort_keys=True)
@@ -100,17 +102,24 @@ def read_current(cfg: dict) -> tuple[Path, Path, dict]:
     run_id = pointer.get("run_id")
     if pointer.get("contract") != _CONTRACT or not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ValueError("FILE_PIPELINE_POINTER_INVALID")
-    generation = root / "generations" / run_id
+    generation_id = pointer.get("generation_id", run_id)
+    if not isinstance(generation_id, str) or not re.fullmatch(re.escape(run_id) + r"(?:_zh_[a-f0-9]{20})?", generation_id):
+        raise ValueError("FILE_PIPELINE_GENERATION_ID_INVALID")
+    generation = root / "generations" / generation_id
     if generation.resolve() != generation:
         raise ValueError("FILE_PIPELINE_GENERATION_ALIAS")
     manifest_path = generation / "commit.json"
     if _digest(manifest_path) != pointer.get("manifest_sha256"):
         raise ValueError("FILE_PIPELINE_MANIFEST_CHANGED")
     manifest = _json(manifest_path)
-    if manifest.get("contract") != _CONTRACT or manifest.get("run_id") != run_id or manifest.get("date") != run_id[:10]:
+    if (manifest.get("contract") != _CONTRACT or manifest.get("run_id") != run_id or manifest.get("date") != run_id[:10]
+            or manifest.get("generation_id", run_id) != generation_id):
         raise ValueError("FILE_PIPELINE_COMMIT_IDENTITY_INVALID")
     snapshot = Path(cfg["paths"]["snapshots"]) / manifest["date"] / run_id
-    _matching_files(generation, manifest["files"], _FILES.values())
+    names = [*_FILES.values(), *(name for name in (_APPROVALS_FILE, _PATCH_FILE) if name in manifest["files"])]
+    if generation_id != run_id and not {_APPROVALS_FILE, _PATCH_FILE}.issubset(names):
+        raise ValueError("FILE_PIPELINE_REVISION_EVIDENCE_MISSING")
+    _matching_files(generation, manifest["files"], names)
     snapshot_files = manifest["snapshot_files"]
     names = (*_SNAPSHOT_FILES, _DELTA_FILE) if _DELTA_FILE in snapshot_files else _SNAPSHOT_FILES
     _matching_files(snapshot, snapshot_files, names)
@@ -130,6 +139,7 @@ def run_file_daily(cfg: dict, *, business_date: str) -> dict:
     lock.acquire(run_id, command="file-production-run")
     try:
         prior_metrics = ()
+        approvals = None
         if (root / "current.json").exists():
             prior, _, manifest = read_current(cfg)
             if business_date == manifest["date"]:
@@ -138,6 +148,8 @@ def run_file_daily(cfg: dict, *, business_date: str) -> dict:
                 raise ValueError("FILE_PIPELINE_DATE_BEFORE_CURRENT")
             seed = {key: prior / relative for key, relative in _FILES.items()}
             prior_metrics = manifest.get("collection_history", ())
+            if _APPROVALS_FILE in manifest["files"]:
+                approvals = prior / _APPROVALS_FILE
         else:
             seed = {"master": Path(cfg["paths"]["master"])}
             seed.update({key: Path(cfg["paths"]["state"]) / Path(relative).name
@@ -172,8 +184,12 @@ def run_file_daily(cfg: dict, *, business_date: str) -> dict:
         if quality.state not in {"COLLECTION_OK", "COLLECTION_WARN"}:
             return {**outcome, "state": "BLOCKED", "exit_code": 20,
                     "commit_status": "FILE_COLLECTION_QUALITY_BLOCKED"}
+        files = list(_FILES.values())
+        if approvals is not None:
+            shutil.copyfile(approvals, stage / _APPROVALS_FILE)
+            files.append(_APPROVALS_FILE)
         manifest = {"contract": _CONTRACT, "collection_history": history, "run_id": run_id, "date": business_date,
-                    "sku_count": count, "files": {name: _digest(stage / name) for name in _FILES.values()},
+                    "sku_count": count, "files": {name: _digest(stage / name) for name in files},
                     "snapshot_files": {name: _digest(snapshot / name) for name in (*_SNAPSHOT_FILES, _DELTA_FILE)}}
         _write_json(stage / "commit.json", manifest)
         _write_json(root / "current.json", {"contract": _CONTRACT, "run_id": run_id,

@@ -11,29 +11,36 @@ from ..excel.reader import read_event_history, read_price_history
 from ..localization.provenance import coerce_field_provenance
 from ..localization.release_gate import PROVENANCE_FIELDS
 from ..services.hashing import localization_field_source_hash, localization_source_hash
-from .file_pipeline import _digest, read_current
+from .file_pipeline import _APPROVALS_FILE, _digest, _json, read_current
 
 
-def bind_approved_translations(cfg: dict, records: tuple[dict, ...]) -> tuple[dict, ...]:
+def bind_approved_translations(cfg: dict, records: tuple[dict, ...], *, generation: Path | None = None) -> tuple[dict, ...]:
     """Retain only approvals that still match both source and actual target."""
     pinned = cfg["file_pipeline"].get("approved_localizations_sha256")
-    if not pinned:
+    revised = generation / _APPROVALS_FILE if generation is not None else None
+    additions = _json(revised)["records"] if revised is not None and revised.is_file() else {}
+    if not pinned and not additions:
         return records
-    approval_path = Path(cfg["project_root"]) / "config" / "file_approved_localizations.json"
-    if approval_path.resolve() != approval_path or _digest(approval_path) != pinned:
-        raise ValueError("FILE_LOCALIZATION_APPROVALS_HASH_MISMATCH")
-    proof = json.loads(approval_path.read_text(encoding="utf-8"))
-    if proof.get("contract") != "ACTION_FILE_LOCALIZATION_APPROVALS_V1" or not isinstance(proof.get("records"), dict):
-        raise ValueError("FILE_LOCALIZATION_APPROVALS_INVALID")
+    baseline = {}
+    if pinned:
+        approval_path = Path(cfg["project_root"]) / "config" / "file_approved_localizations.json"
+        if approval_path.resolve() != approval_path or _digest(approval_path) != pinned:
+            raise ValueError("FILE_LOCALIZATION_APPROVALS_HASH_MISMATCH")
+        proof = json.loads(approval_path.read_text(encoding="utf-8"))
+        if proof.get("contract") != "ACTION_FILE_LOCALIZATION_APPROVALS_V1" or not isinstance(proof.get("records"), dict):
+            raise ValueError("FILE_LOCALIZATION_APPROVALS_INVALID")
+        baseline = proof["records"]
     result = []
     for record in records:
         row = dict(record)
-        approval = proof["records"].get(str(row["sku"]), {})
-        if approval.get("zh_source_hash") == localization_source_hash(row):
-            row["zh_source_hash"] = approval["zh_source_hash"]
+        approval = baseline.get(str(row["sku"]), {})
+        revised_approval = additions.get(str(row["sku"]), {})
+        aggregate = localization_source_hash(row)
+        if aggregate in (approval.get("zh_source_hash"), revised_approval.get("zh_source_hash")):
+            row["zh_source_hash"] = aggregate
         trusted = {}
         for field, canonical in PROVENANCE_FIELDS.items():
-            evidence = (approval.get("fields") or {}).get(canonical)
+            evidence = (revised_approval.get("fields") or {}).get(canonical, (approval.get("fields") or {}).get(canonical))
             if not isinstance(evidence, dict) or "target" not in evidence:
                 continue
             if str(evidence["target"] or "").strip() != str(row.get(field) or "").strip():
@@ -43,16 +50,16 @@ def bind_approved_translations(cfg: dict, records: tuple[dict, ...]) -> tuple[di
             except ValueError:
                 continue
             if evidence.get("source_hash") == expected:
-                trusted[canonical] = {k: v for k, v in evidence.items() if k != "target"}
+                trusted[canonical] = {**{k: v for k, v in evidence.items() if k != "target"}, "value": row.get(field)}
         row["zh_field_provenance"] = trusted
         result.append(row)
     return tuple(result)
 
 
-def audit_file_master(cfg: dict, records: tuple[dict, ...], *, run_id: str) -> dict:
+def audit_file_master(cfg: dict, records: tuple[dict, ...], *, run_id: str, source_commit_id: str) -> dict:
     """Apply formal Master data checks to the already proven file generation."""
     generation, _, manifest = read_current(cfg)
-    if manifest["run_id"] != run_id:
+    if manifest["run_id"] != run_id or manifest.get("generation_id", run_id) != source_commit_id:
         raise ValueError("FILE_RELEASE_SOURCE_CHANGED")
     issues = []
     for row in records:
@@ -89,5 +96,5 @@ def audit_file_master(cfg: dict, records: tuple[dict, ...], *, run_id: str) -> d
             if sku not in known:
                 issues.append(f"{code}:{sku}")
     return {"release_ready": not issues, "status": "PASS" if not issues else "FAIL",
-            "commit_id": run_id, "records_checked": len(records),
+            "commit_id": source_commit_id, "records_checked": len(records),
             "issues": list(dict.fromkeys(issues))}

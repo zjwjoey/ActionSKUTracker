@@ -229,6 +229,8 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--run-id", required=True)
     la.add_argument("--dry-run", action="store_true")
     la.add_argument("--commit", action="store_true")
+    la.add_argument("--file-approval", type=Path)
+    la.add_argument("--approval-sha256")
     dq = sub.add_parser("data-quality", help="Data Quality & Integrity V1")
     dq_sub = dq.add_subparsers(dest="data_quality_command", required=True)
     dq_sub.add_parser("audit-history", help="只读审计历史正式事实")
@@ -410,7 +412,7 @@ def main(argv=None) -> int:
     from .operations.file_pipeline import enabled as file_pipeline_enabled
     if file_pipeline_enabled(cfg) and args.command not in {
         "data-update", "production-run", "daily-run", "status", "qa", "export", "export-template1", "extract",
-        "export-history", "dictionary-enrich", "dictionary-coverage", "localization-audit", "localization-enrich",
+        "export-history", "dictionary-enrich", "dictionary-coverage", "localization-audit", "localization-enrich", "localization-apply",
     }:
         print(json.dumps({"error": "COMMAND_NOT_AVAILABLE_WITH_FILE_STORAGE"}), file=sys.stderr)
         return 2
@@ -1094,6 +1096,16 @@ def main(argv=None) -> int:
         print(json.dumps(result, ensure_ascii=False)); return 0
     if args.command in {"localization-apply", "translation-apply"}:
         try:
+            if file_pipeline_enabled(cfg):
+                from .operations.file_localization import apply_file_localization
+                if args.dry_run or not args.commit or not args.file_approval or not args.approval_sha256:
+                    raise ValueError("FILE_LOCALIZATION_REQUIRES_EXPLICIT_APPROVAL_COMMIT")
+                result = apply_file_localization(cfg, run_id=args.run_id, approval_path=args.file_approval,
+                                                 approval_sha256=args.approval_sha256)
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
+            if getattr(args, "file_approval", None) or getattr(args, "approval_sha256", None):
+                raise ValueError("FILE_LOCALIZATION_REQUIRES_FILE_STORAGE")
             if getattr(args, "from_registry", False):
                 if not args.base_commit_id:
                     raise ValueError("REGISTRY_APPLY_BASE_COMMIT_REQUIRED")

@@ -184,3 +184,89 @@ def test_file_extraction_filters_and_paginates_current_evidence(monkeypatch):
     assert result.source_commit_id == "run"
     with pytest.raises(ValueError, match="FILE_EXTRACTION_EVIDENCE_UNAVAILABLE:has_image"):
         file_current.extract_file_current({}, ExtractionQuery(has_image=False))
+
+
+def test_approved_file_patch_is_atomic_and_replay_safe(file_cfg, monkeypatch):
+    from types import SimpleNamespace
+    from action_tracker.excel.reader import load_current
+    from action_tracker.exporting.difference_whitelist import value_hash
+    from action_tracker.localization.contracts import POLICY_VERSION
+    from action_tracker.operations import file_localization, file_release
+    from action_tracker.services.hashing import localization_field_source_hash
+
+    initial_path = file_cfg["paths"]["master"]
+    wb = openpyxl.load_workbook(initial_path)
+    ws = wb["01_SKU_ZH_CURRENT"]
+    ws["B1"], ws["B2"] = "中文品名", "水杯"
+    ws = wb["02_SKU_ES_CURRENT"]
+    ws["B1"], ws["B2"] = "西班牙语品名", "Vaso"
+    wb.save(initial_path)
+    wb.close()
+    _result(monkeypatch, passed=True)
+    run = file_pipeline.run_file_daily(file_cfg, business_date="2026-12-13")["run_id"]
+    prior, snapshot, manifest = file_pipeline.read_current(file_cfg)
+    pointer = file_pipeline._root(file_cfg) / "current.json"
+    original_pointer = file_pipeline._json(pointer)
+    file_cfg["paths"]["dictionary_baseline"] = file_cfg["project_root"] / "dictionary"
+    file_cfg["file_pipeline"]["localization_apply_enabled"] = True
+    monkeypatch.setattr(file_localization, "load_dictionary_context", lambda cfg: None)
+    monkeypatch.setattr(file_localization, "review_collection", lambda *a, **k: (SimpleNamespace(state="COLLECTION_OK"), []))
+    qa = {"overall_ready": False, "findings": [{"code": "NUMERIC_ADDED"}], "canonical_findings": []}
+    monkeypatch.setattr(file_localization, "field_qa", lambda *args: qa)
+    row = load_current(prior / "Action_Master.xlsx")["1234567"]
+    patch = {"contract": "ACTION_FILE_LOCALIZATION_PATCH_V1", "run_id": run, "policy_version": POLICY_VERSION,
+             "approval_mode": "OWNER_AUTHORIZED_PROXY", "approval_evidence": "local isolated test",
+             "approved_by": "agent:fixture", "base_manifest_sha256": file_pipeline._digest(prior / "commit.json"),
+             "fields": [{"sku": "1234567", "field": "name", "target": "杯子", "decision": "CORRECTED", "risk": "LOW",
+                         "review_note": "same source concept", "before_sha256": value_hash("水杯"),
+                         "target_sha256": value_hash("杯子"), "source_hash": localization_field_source_hash(row, "name")}]}
+    path = file_cfg["project_root"] / "patch.json"
+    file_pipeline._write_json(path, patch)
+    args = dict(run_id=run, approval_path=path, approval_sha256=file_pipeline._digest(path))
+    with pytest.raises(ValueError, match="NUMERIC_ADDED"):
+        file_localization.apply_file_localization(file_cfg, **args)
+    assert file_pipeline.read_current(file_cfg)[0] == prior
+    qa.update(overall_ready=True, canonical_status="NOT_REQUIRED")
+    assert file_localization.apply_file_localization(file_cfg, **args)["fields_written"] == 1
+    current, same_snapshot, changed_manifest = file_pipeline.read_current(file_cfg)
+    assert same_snapshot == snapshot and manifest["snapshot_files"] == changed_manifest["snapshot_files"]
+    assert load_current(prior / "Action_Master.xlsx")["1234567"]["name_zh"] == "水杯"
+    new = load_current(current / "Action_Master.xlsx")["1234567"]
+    assert new["name_zh"] == "杯子"
+    proven, = file_release.bind_approved_translations(file_cfg, (new,), generation=current)
+    assert proven["zh_field_provenance"]["name"]["review_status"] == "APPROVED"
+    assert file_localization.apply_file_localization(file_cfg, **args)["status"] == "ALREADY_APPLIED"
+    file_pipeline._write_json(pointer, original_pointer)
+    assert file_localization.apply_file_localization(file_cfg, **args)["status"] == "APPLIED"
+    assert file_pipeline.read_current(file_cfg)[0] == current
+
+
+def test_title_repair_preserves_standalone_size_and_does_not_restore_brand_fragment():
+    from action_tracker.exporting.repair_rules import repair_title_with_context
+
+    assert repair_title_with_context("蛋白饮料", "Bebida proteica XXL Nutrition") == "蛋白饮料"
+    assert repair_title_with_context("运动衫", "Sudadera XXL") == "运动衫｜XXL"
+
+
+def test_file_template_current_observation_does_not_change_weekly_history(tmp_path):
+    from action_tracker.exporting.history import HistoryExportError, HistorySourceStat, PresenceHistory, build_presence_rows
+    from action_tracker.exporting.service import ExportSource
+    from action_tracker.exporting.template1_service import _attach_file_current_observation
+
+    monday, today = "2026-12-07", "2026-12-13"
+    stat = HistorySourceStat(monday, "weekly.xlsx", 2, 2, 0, True, True, True, "A", "COMPLETE")
+    history = PresenceHistory((monday,), {"1": {monday: 1}, "2": {monday: 1}}, {}, {}, (stat,), None, 0, strict_weekly=True)
+    source = ExportSource(today, "live-run", "FILE_CURRENT", ({"sku": "2"}, {"sku": "3"}), None,
+                          directory=tmp_path, presence_source_commit_id="live-run")
+    (tmp_path / "products_normalized.csv").write_text("sku\n2\n3\n", encoding="utf-8")
+    report = dict(today_sku=2, sitemap_sku_count=2, listing_sku_count=2, both_sources_count=2, qa_state="PASS",
+                  observation_complete=True, presence_mode="FULL", presence_access_state="NORMAL")
+    report_path = tmp_path / "run_report.json"
+    file_pipeline._write_json(report_path, report)
+    result = _attach_file_current_observation(history, source)
+    rows = {row["编号"]: row for row in build_presence_rows(result, export_date=today, current_records=list(source.records))}
+    assert (rows["1"][today], rows["2"][today], rows["3"][today], rows["3"][monday]) == (0, 1, 1, 0)
+    assert history.dates == (monday,) and today not in history.presence_by_sku["1"]
+    file_pipeline._write_json(report_path, {**report, "both_sources_count": 1})
+    with pytest.raises(HistoryExportError, match="TEMPLATE1_CURRENT_OBSERVATION_INCOMPLETE"):
+        _attach_file_current_observation(history, source)

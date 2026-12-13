@@ -110,7 +110,8 @@ def _research_release_result(cfg: dict[str, Any], source: "ExportSource", rows: 
     try:
         if source.kind == "FILE_CURRENT":
             from ..operations.file_release import audit_file_master
-            master_quality = audit_file_master(cfg, source.records, run_id=source.run_id)
+            master_quality = audit_file_master(cfg, source.records, run_id=source.run_id,
+                                             source_commit_id=source.source_commit_id or source.run_id)
         else:
             master_quality = audit_master_quality(_database_path(cfg)).as_dict()
     except Exception as exc:
@@ -762,6 +763,7 @@ def resolve_formal_source(
         try:
             records = bind_approved_translations(
                 cfg, tuple(load_current(generation / "Action_Master.xlsx").values()),
+                generation=generation if "localization_approvals.json" in commit["files"] else None,
             )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise ExportValidationError(f"FILE_EXPORT_LOCALIZATION_EVIDENCE_INVALID:{exc}") from exc
@@ -769,7 +771,7 @@ def resolve_formal_source(
             raise ExportValidationError("FILE_EXPORT_SKU_COUNT_MISMATCH")
         return ExportSource(export_date=export_date, run_id=commit["run_id"], kind="FILE_CURRENT",
                             records=records, source_master_file_hash=commit["files"]["Action_Master.xlsx"],
-                            directory=directory, source_commit_id=commit["run_id"],
+                            directory=directory, source_commit_id=commit.get("generation_id", commit["run_id"]),
                             presence_source_commit_id=commit["run_id"])
     # Once SQLite PRIMARY is active, the latest committed DB head is the
     # authoritative CURRENT source for that date. Historical dates continue to
