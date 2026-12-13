@@ -304,7 +304,12 @@ def run_daily(
         fact_baseline = baseline
         known = st.load_known_skus(paths["state"])
         offline = st.load_offline_skus(paths["state"])
-        prior_listing = {}
+        from ..operations.file_pipeline import enabled as file_pipeline_enabled
+        if file_pipeline_enabled(cfg):
+            from ..services.listing_evidence import file_committed_listing_baseline
+            prior_listing = file_committed_listing_baseline(cfg)
+        else:
+            prior_listing = {}
     trans = st.load_translation_state(paths["state"])
     log.info("baseline=%d known=%d offline=%d run_id=%s dry_run=%s", len(baseline), len(known), len(offline), run_id, dry_run)
 

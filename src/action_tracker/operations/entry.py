@@ -19,6 +19,11 @@ from .runner import ProductionRunner
 
 def run_production(cfg: dict[str, Any], *, business_date: str, resume: bool = False, from_step: str | None = None,
                    dry_run: bool = False, no_network: bool = False, run_id: str | None = None) -> dict[str, Any]:
+    from .file_pipeline import enabled, run_file_daily
+    if enabled(cfg):
+        if resume or from_step or dry_run or no_network or run_id:
+            raise ValueError("FILE_PIPELINE_REQUIRES_FRESH_LIVE_RUN")
+        return run_file_daily(cfg, business_date=business_date)
     root = Path(cfg["project_root"]) / "runtime" / "reports" / "daily"
     db = database_path(cfg)
     report_root = Path(cfg["project_root"]) / "runtime" / "reports" / "daily"

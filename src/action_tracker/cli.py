@@ -49,13 +49,13 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--date", required=True, help="导出业务日期（YYYY-MM-DD）")
     e.add_argument("--run-id", help="可选：指定该日期已正式提交的 run_id")
     e.add_argument("--selection-id", help="可选：仅导出已保存 Selection 的 SKU")
-    e.add_argument("--research-release", action="store_true", help="启用严格 research_release 门禁（仅 SQLite 已 Apply 中文来源）")
+    e.add_argument("--research-release", action="store_true", help="启用严格 research_release 门禁，要求已审批中文与当前西语源一致")
     e.add_argument("--annotation-plan", type=Path, help="使用已授权、精确来源绑定的计划导出带来源待核备注中文版")
     e.add_argument("--tracked-conflicts", action="store_true", help="按持续白名单生成来源待核备注版")
     e.add_argument("--annotate-original-prices", action="store_true", help="研究备注版对等于或低于现价的原价留空并披露原值")
     e.add_argument("--tracking-authorization-ref", help="本次备注版的授权依据")
     e.add_argument("--tracking-authorization-text", help="本次备注版授权内容")
-    x = sub.add_parser("extract", help="统一商品提取（SQLite PRIMARY 只读）")
+    x = sub.add_parser("extract", help="统一商品提取（只读）")
     x.add_argument("--query-json", help="查询 JSON 文件或 JSON 字符串")
     x.add_argument("--keyword")
     x.add_argument("--canonical-id"); x.add_argument("--canonical-id-list", dest="canonical_ids", action="append")
@@ -407,6 +407,13 @@ def main(argv=None) -> int:
     # Keep compatibility with small test/scheduler adapters that expose the
     # historical zero-argument loader when no profile was requested.
     cfg = load_settings(overlay_paths=profile_paths) if profile_paths else load_settings()
+    from .operations.file_pipeline import enabled as file_pipeline_enabled
+    if file_pipeline_enabled(cfg) and args.command not in {
+        "data-update", "production-run", "daily-run", "status", "qa", "export", "export-template1", "extract",
+        "export-history", "dictionary-enrich", "dictionary-coverage", "localization-audit", "localization-enrich",
+    }:
+        print(json.dumps({"error": "COMMAND_NOT_AVAILABLE_WITH_FILE_STORAGE"}), file=sys.stderr)
+        return 2
     ensure_runtime_dirs(cfg)
     setup_logging(cfg["paths"]["logs"])
 
@@ -415,7 +422,8 @@ def main(argv=None) -> int:
     if args.command == "daily-run":
         dry_run = True if args.dry_run is None else args.dry_run
         from .database.integration import storage_mode
-        if not dry_run and storage_mode(cfg) == "SQLITE_PRIMARY":
+        from .operations.file_pipeline import enabled as file_pipeline_enabled
+        if file_pipeline_enabled(cfg) or (not dry_run and storage_mode(cfg) == "SQLITE_PRIMARY"):
             print(json.dumps({"error": "FORMAL_RUN_REQUIRES_DATA_UPDATE"}, ensure_ascii=False), file=sys.stderr)
             return 2
         from .orchestrator.daily import run_daily
@@ -1222,7 +1230,18 @@ def main(argv=None) -> int:
         if args.has_image: payload["has_image"] = True
         if args.image_ready_for_export: payload["image_ready_for_export"] = True
         if args.desc: payload["descending"] = True
-        result = ExtractionService(database_path(cfg)).execute(ExtractionQuery.from_dict(payload))
+        query = ExtractionQuery.from_dict(payload)
+        if file_pipeline_enabled(cfg):
+            from .extraction.file_current import extract_file_current
+            try:
+                if args.save_selection:
+                    raise ValueError("FILE_EXTRACTION_SELECTION_REQUIRES_SEALED_PROOF")
+                result = extract_file_current(cfg, query)
+            except (ValueError, OSError) as exc:
+                print(_json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                return 2
+        else:
+            result = ExtractionService(database_path(cfg)).execute(query)
         if args.save_selection:
             saved = SelectionService(database_path(cfg)).create(args.save_selection, result.query)
             output = {"selection": saved}
@@ -1395,10 +1414,19 @@ def _status(cfg) -> int:
     from .database.production import database_status, validate_production_database
     from .excel.reader import load_current
 
+    from .operations.file_pipeline import enabled as file_pipeline_enabled, read_current
     master = cfg["paths"]["master"]
+    state_dir = cfg["paths"]["state"]
+    if file_pipeline_enabled(cfg):
+        try:
+            generation, _, _ = read_current(cfg)
+        except FileNotFoundError:
+            print("FILE_PIPELINE_NO_PUBLISHED_GENERATION", file=sys.stderr)
+            return 2
+        master, state_dir = generation / "Action_Master.xlsx", generation / "state"
     cur = load_current(master) if master.exists() else {}
-    known = st.load_known_skus(cfg["paths"]["state"])
-    offline = st.load_offline_skus(cfg["paths"]["state"])
+    known = st.load_known_skus(state_dir)
+    offline = st.load_offline_skus(state_dir)
     mode = storage_mode(cfg)
     print("项目根: ", cfg["project_root"])
     print("Storage Mode: ", mode)

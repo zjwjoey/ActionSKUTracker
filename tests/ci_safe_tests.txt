@@ -299,3 +299,4 @@ tests/test_registry_prepared_owner.py
 tests/test_no_resolution_outcome.py
 tests/test_terminology_conflict_outcome.py
 tests/test_workflow_translation_claim_resume.py
+tests/test_file_pipeline.py

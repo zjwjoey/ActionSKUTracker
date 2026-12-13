@@ -147,6 +147,9 @@ def load_presence_history(cfg: dict[str, Any], *, as_of_date: str | None = None)
     if not isinstance(include_committed, bool):
         raise HistoryExportError("HISTORY_INCLUDE_COMMITTED_INVALID")
     if include_committed:
+        from ..operations.file_pipeline import enabled as file_pipeline_enabled
+        if file_pipeline_enabled(cfg):
+            raise HistoryExportError("FILE_HISTORY_REQUIRES_ORIGINAL_WEEKLY_SOURCES")
         from ..database.integration import database_path
         db_path = Path(database_path(cfg)).resolve()
         if not db_path.is_file():

@@ -91,7 +91,7 @@ def _json_digest(value: Any) -> str:
 
 def validate_production_release(cfg: dict[str, Any], source: "ExportSource", rows: list[dict[str, Any]]) -> dict[str, Any]:
     """The same complete strict gate for catalog and Template 1 publication."""
-    if source.kind != "SQLITE_CURRENT":
+    if source.kind not in {"SQLITE_CURRENT", "FILE_CURRENT"}:
         raise ExportValidationError("PRODUCTION_RELEASE_REQUIRES_SQLITE_CURRENT")
     validate_spanish_source_fields(source.records)
     validate_zh_rows_against_source(rows, source.records)
@@ -108,7 +108,11 @@ def _research_release_result(cfg: dict[str, Any], source: "ExportSource", rows: 
     from ..localization.release_gate import audit_research_release, load_allowed_tokens, load_explicit_exceptions
     from ..data_quality.master_gate import audit_master_quality
     try:
-        master_quality = audit_master_quality(_database_path(cfg)).as_dict()
+        if source.kind == "FILE_CURRENT":
+            from ..operations.file_release import audit_file_master
+            master_quality = audit_file_master(cfg, source.records, run_id=source.run_id)
+        else:
+            master_quality = audit_master_quality(_database_path(cfg)).as_dict()
     except Exception as exc:
         raise ExportValidationError(f"MASTER_QUALITY_GATE_ERROR:{type(exc).__name__}") from exc
     release = audit_research_release(
@@ -218,7 +222,7 @@ def build_final_zh_projection(
             dictionary = load_dictionary_context(cfg)
             dictionary_hash = dictionary.content_hash
             allowed_tokens = _export_repair_allowed_tokens(dictionary)
-        if source.kind == "SQLITE_CURRENT":
+        if source.kind in {"SQLITE_CURRENT", "FILE_CURRENT"}:
             rows, fallbacks = build_zh_rows_from_localized_source(
                 source.records, category_context=dictionary, repair_report=report,
                 repair_overrides_path=Path(cfg.get("export_repair_overrides_path") or default_overrides_path(Path(cfg["project_root"]))),
@@ -254,7 +258,7 @@ def build_final_zh_projection(
     audit = dict(report.audit)
     rows_hash = canonical_export_rows_hash(rows)
     if mode == PRODUCTION_RELEASE:
-        if source.kind != "SQLITE_CURRENT":
+        if source.kind not in {"SQLITE_CURRENT", "FILE_CURRENT"}:
             raise ExportValidationError("PRODUCTION_RELEASE_REQUIRES_SQLITE_CURRENT")
         if not bool(audit.get("release_ready")):
             raise ExportValidationError(
@@ -340,10 +344,12 @@ def _export_catalog_impl(
     if release_mode == PRODUCTION_RELEASE:
         if language != "zh":
             raise ExportValidationError("RESEARCH_RELEASE_ZH_ONLY")
-        if source.kind != "SQLITE_CURRENT":
+        if source.kind not in {"SQLITE_CURRENT", "FILE_CURRENT"}:
             raise ExportValidationError("RESEARCH_RELEASE_REQUIRES_SQLITE_APPLIED_SOURCE")
     artifact_source_commit_id = source.source_commit_id or _commit_id_for_run(_database_path(cfg), source.run_id)
     selection_source_commit_id = None
+    if selection_id and source.kind == "FILE_CURRENT":
+        raise ExportValidationError("FILE_EXPORT_SELECTION_REQUIRES_FILE_SELECTION_EVIDENCE")
     if selection_id:
         from ..extraction.selections import SelectionService
         selection = SelectionService(_database_path(cfg)).get(selection_id)
@@ -727,6 +733,44 @@ def resolve_formal_source(
     profile: ExportProfile,
 ) -> ExportSource:
     """解析唯一正式 run；最新正式 run 才允许直接读取 Master CURRENT。"""
+    from ..operations.file_pipeline import enabled as file_pipeline_enabled, read_current
+    if file_pipeline_enabled(cfg):
+        try:
+            generation, directory, commit = read_current(cfg)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ExportValidationError(f"FILE_EXPORT_COMMIT_UNVERIFIED:{exc}") from exc
+        if commit["date"] != export_date or (requested_run_id and requested_run_id != commit["run_id"]):
+            raise ExportValidationError("FILE_EXPORT_SOURCE_NOT_CURRENT")
+        policy = profile.source_policy
+        qa = json.loads((directory / "qa_report.json").read_text(encoding="utf-8"))
+        report = json.loads((directory / "run_report.json").read_text(encoding="utf-8"))
+        if (report.get("run_id") != commit["run_id"] or report.get("dry_run") is not False
+                or report.get("commit_status") != (policy.get("required_commit_status") or "FULL_COMMIT")
+                or qa.get("passed") is not True or qa.get("state") not in policy.get("allowed_qa_states", ())):
+            raise ExportValidationError("FILE_EXPORT_SOURCE_QA_BLOCKED")
+        from ..operations.file_collection_quality import review_collection
+        from ..operations.file_release import bind_approved_translations
+        # Re-run the historical gate before a file generation becomes a
+        # formal export source, including older pilot commit manifests.
+        history = [r for r in commit.get("collection_history", ()) if r.get("run_id") != commit["run_id"]]
+        try:
+            quality, _ = review_collection(cfg, report, prior_metrics=history)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ExportValidationError(f"FILE_EXPORT_COLLECTION_EVIDENCE_INVALID:{exc}") from exc
+        if quality.state not in {"COLLECTION_OK", "COLLECTION_WARN"}:
+            raise ExportValidationError(f"FILE_EXPORT_COLLECTION_QUALITY_BLOCKED:{quality.state}")
+        try:
+            records = bind_approved_translations(
+                cfg, tuple(load_current(generation / "Action_Master.xlsx").values()),
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ExportValidationError(f"FILE_EXPORT_LOCALIZATION_EVIDENCE_INVALID:{exc}") from exc
+        if len(records) != commit["sku_count"]:
+            raise ExportValidationError("FILE_EXPORT_SKU_COUNT_MISMATCH")
+        return ExportSource(export_date=export_date, run_id=commit["run_id"], kind="FILE_CURRENT",
+                            records=records, source_master_file_hash=commit["files"]["Action_Master.xlsx"],
+                            directory=directory, source_commit_id=commit["run_id"],
+                            presence_source_commit_id=commit["run_id"])
     # Once SQLite PRIMARY is active, the latest committed DB head is the
     # authoritative CURRENT source for that date. Historical dates continue to
     # use immutable formal snapshots because the DB is append-only and does not

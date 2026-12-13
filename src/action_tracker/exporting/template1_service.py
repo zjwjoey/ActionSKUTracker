@@ -54,6 +54,8 @@ def export_template1(
         profile = load_profile(cfg, language="es", no_images=True)
         source = resolve_formal_source(cfg, export_date=export_date, requested_run_id=run_id, profile=profile)
         artifact_source_commit_id = source.source_commit_id or _commit_id_for_run(_database_path(cfg), source.run_id)
+        if selection_id and source.kind == "FILE_CURRENT":
+            raise ExportValidationError("FILE_EXPORT_SELECTION_REQUIRES_FILE_SELECTION_EVIDENCE")
         history = load_presence_history({**cfg, "history_observation_end_date": export_date})
         records = [r for r in source.records if str(r.get("sku") or "") not in history.excluded_skus]
         selection_source_commit_id = None

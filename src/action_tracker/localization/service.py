@@ -34,15 +34,32 @@ def _existing_zh(db_path: Path) -> dict[str, dict[str, Any]]:
 
 
 def audit_current(cfg: Mapping[str, Any], *, run_id: str | None = None, records: list[dict[str, Any]] | None = None, persist_reviews: bool = False) -> dict[str, Any]:
-    """Resolve/validate every PRIMARY CURRENT SKU without writing production data."""
+    """Resolve and validate CURRENT SKU translations without applying them."""
     from ..exporting.difference_whitelist import conflict_tracking_from_config, pending_conflict_report
+    from ..operations.file_pipeline import enabled as file_pipeline_enabled, read_current
     tracking_registry = conflict_tracking_from_config(cfg)
-    db_path = database_path(dict(cfg))
-    records = records if records is not None else ProductionRepository(db_path).load_current_export_records()
+    db_path = None
+    file_commit_id = None
+    if file_pipeline_enabled(cfg):
+        from ..excel.reader import load_current
+        from ..exporting.dictionary_join import load_dictionary_context
+        generation, _, proof = read_current(cfg)
+        if records is not None or (run_id is not None and run_id != proof["run_id"]):
+            raise ValueError("FILE_LOCALIZATION_REQUIRES_COMMITTED_CURRENT_SOURCE")
+        load_dictionary_context(cfg)
+        run_id = file_commit_id = proof["run_id"]
+        records = [{**row, "source_run_id": run_id, "source_commit_id": file_commit_id}
+                   for row in load_current(generation / "Action_Master.xlsx").values()]
+        # Expose workbook text for review without promoting it to an approval.
+        existing = {str(row["sku"]): {key: row.get(key) for key in LOCALIZATION_FIELDS}
+                    for row in records}
+    else:
+        db_path = database_path(dict(cfg))
+        records = records if records is not None else ProductionRepository(db_path).load_current_export_records()
+        existing = _existing_zh(db_path) if db_path.exists() else {}
     directory = Path(cfg["paths"].get("dictionary_baseline") or Path(cfg["project_root"]) / "data" / "dictionary")
     knowledge = KnowledgeLoader(directory).load()
     engine = LocalizationEngine(knowledge=knowledge)
-    existing = _existing_zh(db_path) if db_path.exists() else {}
     tracking = None
     tracked_fields = {}
     tracking_values = {}
@@ -251,8 +268,8 @@ def audit_current(cfg: Mapping[str, Any], *, run_id: str | None = None, records:
     if tracking is not None:
         coverage['source_conflict_tracking'] = {**tracking, 'report': str(out / 'source_conflict_tracking.json')}
     (out / "coverage.json").write_text(json.dumps(coverage, ensure_ascii=False, indent=2), encoding="utf-8")
-    source_commit_id = None
-    if db_path.exists():
+    source_commit_id = file_commit_id
+    if db_path is not None and db_path.exists():
         try:
             source_commit_id = ProductionRepository(db_path).current_head()
         except Exception:
@@ -290,6 +307,9 @@ def _review_rows(audit_rows: list[dict[str, Any]], run_id: str) -> list[dict[str
 
 
 def apply_from_audit(cfg: Mapping[str, Any], *, run_id: str, commit: bool = False) -> dict[str, Any]:
+    from ..operations.file_pipeline import enabled as file_pipeline_enabled
+    if commit and file_pipeline_enabled(cfg):
+        raise PermissionError("FILE_LOCALIZATION_APPLY_REQUIRES_SEALED_APPROVAL_IMPORT")
     result = audit_current(cfg, run_id=run_id)
     if not commit:
         result["formal_apply"] = False
