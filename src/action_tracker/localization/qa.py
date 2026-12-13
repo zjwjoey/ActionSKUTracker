@@ -1012,6 +1012,11 @@ def _semantic_aliases(source_term: str, source_text: str, canonical: str) -> tup
         remaining = re.sub(r"\b(?:fibras?|viscosa)\s+de\s+bambú\b", " ", source_text, flags=re.I)
         if remaining != source_text and not re.search(r"\bbambú\b", remaining, re.I):
             return ("竹纤维",)
+        # This construction describes the microfiber, as distinct from the
+        # material of an entire object denoted by a generic “de bambú”.
+        remaining = re.sub(r"^\s*bayetas?\s+de\s+microfibra\s+de\s+bambú\b", " ", source_text, flags=re.I)
+        if remaining != source_text and not re.search(r"\bbambú\b", remaining, re.I):
+            return ("竹纤维",)
         # Retail sock titles/prose use calcetines de bambú for bamboo textile.
         # A percentage may qualify that same textile; another bamboo object,
         # an accessory or negated material must not inherit this equivalence.

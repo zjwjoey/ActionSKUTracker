@@ -248,6 +248,29 @@ def test_title_repair_preserves_standalone_size_and_does_not_restore_brand_fragm
     assert repair_title_with_context("运动衫", "Sudadera XXL") == "运动衫｜XXL"
 
 
+def test_source_damage_recovery_requires_exact_confirmed_listing_spec():
+    from action_tracker.operations.file_localization import _verified_spec_recovery
+
+    row = {"product_url": "https://www.action.com/es-es/p/3219920/juego-de-sellos-de-cera-avec/", "spec_es": "6 uds."}
+    observed = {**row, "_listing_evidence_confidence": "COMMITTED_HASH_BOUND",
+                "_listing_evidence_hash": "bound-row", "_canonical_confirmation_pending": []}
+    proof = {"field": "spec", "source_recovery": {"kind": "COMMITTED_OFFICIAL_LISTING_SPEC", "listing_evidence_hash": "bound-row",
+                                                   "official_url": row["product_url"], "source_value": "6 uds."}}
+    assert _verified_spec_recovery(proof, row, observed)
+    assert not _verified_spec_recovery({**proof, "field": "details"}, row, observed)
+    assert not _verified_spec_recovery(proof, row, {**observed, "spec_es": "5 uds."})
+    assert not _verified_spec_recovery(proof, row, {**observed, "_listing_evidence_hash": "another-row"})
+    assert not _verified_spec_recovery(proof, row, {**observed, "_canonical_confirmation_pending": ["spec_es"]})
+
+
+def test_bamboo_microfiber_alias_is_source_context_specific():
+    from action_tracker.localization.qa import _semantic_aliases
+
+    assert "竹纤维" in _semantic_aliases("bambú", "Bayeta de microfibra de bambú Spargo", "竹制")
+    assert "竹纤维" not in _semantic_aliases("bambú", "Bayeta de microfibra de bambú con mango de bambú", "竹制")
+    assert "竹纤维" not in _semantic_aliases("bambú", "Bandeja de bambú", "竹制")
+
+
 def test_file_template_current_observation_does_not_change_weekly_history(tmp_path):
     from action_tracker.exporting.history import HistoryExportError, HistorySourceStat, PresenceHistory, build_presence_rows
     from action_tracker.exporting.service import ExportSource

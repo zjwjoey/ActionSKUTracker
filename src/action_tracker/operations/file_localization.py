@@ -19,6 +19,7 @@ from ..localization.product_family import build_translation_context
 from ..localization.qa import guard_translation
 from ..localization.release_gate import CURRENT_FRESHNESS
 from ..services.hashing import localization_field_source_hash, localization_source_hash
+from ..services.listing_evidence import file_committed_listing_baseline
 from ..services.runtime import RunLock
 from .file_collection_quality import review_collection
 from .file_pipeline import _APPROVALS_FILE, _CONTRACT, _FILES, _PATCH_FILE, _digest, _json, _matching_files, _root, _write_json, read_current
@@ -74,7 +75,8 @@ def apply_file_localization(cfg: dict, *, run_id: str, approval_path: Path, appr
         registry = conflict_tracking_from_config(cfg)
         blocked = pending_conflict_report(registry, rows.values())["blocked_fields_by_sku"] if registry else {}
         ledger = _json(generation / _APPROVALS_FILE) if _APPROVALS_FILE in current["files"] else {"records": {}}
-        edits = _checked_edits(approval, rows, engine, blocked, ledger, approval_sha256, revision_id, human=human)
+        listing = file_committed_listing_baseline(cfg) if any(edit.get("source_recovery") for edit in approval["fields"]) else {}
+        edits = _checked_edits(approval, rows, engine, blocked, ledger, approval_sha256, revision_id, human=human, listing=listing)
         target = root / "generations" / revision_id
         expected = {sku: {**row, **edits.get(sku, {})} for sku, row in rows.items()}
         file_names = (*_FILES.values(), _APPROVALS_FILE, _PATCH_FILE)
@@ -111,7 +113,23 @@ def apply_file_localization(cfg: dict, *, run_id: str, approval_path: Path, appr
         lock.release()
 
 
-def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id, *, human):
+def _verified_spec_recovery(edit: dict, row: dict, observed: dict) -> bool:
+    """Resolve historical evidence damage only from the same committed official card."""
+    proof = edit.get("source_recovery")
+    if edit.get("field") != "spec" or not isinstance(proof, dict):
+        return False
+    return (
+        proof.get("kind") == "COMMITTED_OFFICIAL_LISTING_SPEC"
+        and observed.get("_listing_evidence_confidence") == "COMMITTED_HASH_BOUND"
+        and bool(proof.get("listing_evidence_hash"))
+        and proof["listing_evidence_hash"] == observed.get("_listing_evidence_hash")
+        and observed.get("_canonical_confirmation_pending") == []
+        and bool(row.get("product_url")) and row["product_url"] == observed.get("product_url") == proof.get("official_url")
+        and bool(row.get("spec_es")) and row["spec_es"] == observed.get("spec_es") == proof.get("source_value")
+    )
+
+
+def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id, *, human, listing):
     edits = {}
     seen = set()
     for edit in approval["fields"]:
@@ -131,7 +149,10 @@ def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id,
             raise ValueError(f"FILE_LOCALIZATION_FIELD_BINDING_FAILED:{sku}:{field}")
         damage = engine.knowledge.get("source_damage_by_sku", {}).get(sku, ())
         source_key = CANONICAL_TO_SOURCE[field]
-        if source_key in damage or source_key.replace("_es", "_es_raw") in damage:
+        recovered = _verified_spec_recovery(edit, row, listing.get(sku, {}))
+        if edit.get("source_recovery") and not recovered:
+            raise ValueError(f"FILE_LOCALIZATION_SOURCE_RECOVERY_MISMATCH:{sku}:{field}")
+        if (source_key in damage or source_key.replace("_es", "_es_raw") in damage) and not recovered:
             raise ValueError(f"FILE_LOCALIZATION_SOURCE_DAMAGE:{sku}:{field}")
         qa = field_qa(engine, row, field, target)
         if not qa["overall_ready"]:
@@ -147,4 +168,6 @@ def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id,
                                      "approval_sha256": digest, "approved_by": approval["approved_by"],
                                      "applied_commit_id": revision_id, "source": "CODEX_SOURCE_REVIEW",
                                      "approval_mode": approval["approval_mode"], "policy_version": POLICY_VERSION}
+        if edit.get("source_recovery"):
+            entry["fields"][field]["source_recovery"] = edit["source_recovery"]
     return edits
