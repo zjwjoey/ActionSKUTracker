@@ -396,8 +396,17 @@ def run_daily(
         presence_mode = "INCOMPLETE"
     presence_blocked = browser_blocked and presence_mode == "INCOMPLETE"
     observation_complete = presence_mode != "INCOMPLETE"
+    # Reconcile obsolete routes before classification. Keep raw sitemap evidence
+    # untouched and use the existing consecutive-absence rules for lifecycle.
+    rejected_routes = {}
+    if (presence_mode == "FULL" and primary_coverage and today_light and not dry_run
+            and (cfg.get("file_pipeline") or {}).get("lite_database") is True):
+        from ..monitor.availability import check_routes
+        urls = updater_mod.sitemap_detail_urls(sitemap.locs)
+        isolated = set(sitemap_skus) - set(today_light) - nuevo_skus - promo_skus
+        rejected_routes = check_routes(browser, {k: urls[k] for k in isolated if k in urls}, access)
     statuses, today_set = run_sku_monitor(
-        sitemap_skus,
+        [k for k in sitemap_skus if k not in rejected_routes],
         today_light,
         baseline,
         known,
@@ -586,6 +595,9 @@ def run_daily(
                              sitemap_only=len(set(sitemap_skus) - set(today_light)),
                              listing_only=len(set(today_light) - set(sitemap_skus)),
                              both_sources=len(set(sitemap_skus) & set(today_light)))
+    if rejected_routes:
+        run_report["excluded_warning_routes"] = rejected_routes
+        run_report["raw_union_count"] = len(set(sitemap_skus) | set(today_light))
     # Evaluate Collection Integrity before snapshot and commit decision. This
     # result is passed through the report and bundle; the writer validates it
     # but does not recalculate it.
@@ -623,7 +635,7 @@ def run_daily(
         "products_normalized": [{"sku": k, **{f: v for f, v in v.items()}} for k, v in today_records.items()],
         "sku_delta": sku_delta_rows,
         "presence_evidence": [{"sku": s.sku, "source_flag": s.source_flag,
-                                 "sitemap_present": s.sitemap_present, "listing_present": s.listing_present,
+                                 "sitemap_present": s.sitemap_present or s.sku in rejected_routes, "listing_present": s.listing_present,
                                  "nuevo_present": s.nuevo_present, "promotion_present": s.promotion_present,
                                  "observation_valid": s.observation_valid} for s in statuses.values()],
         "coverage": primary_coverage,
