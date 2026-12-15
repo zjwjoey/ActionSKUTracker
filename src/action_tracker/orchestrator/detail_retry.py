@@ -101,6 +101,16 @@ def run_detail_retry(cfg: dict[str, Any], parent_run_id: str) -> dict:
     all_plans = _plans(parent)
     completed_before = _completed_skus(parent)
     pending = [plan for plan in all_plans if plan["sku"] not in completed_before]
+    from ..operations.file_pipeline import enabled, read_current
+    if enabled(cfg):
+        _, sealed, proof = read_current(cfg)
+        if sealed != parent or proof["run_id"] != parent_run_id:
+            raise ValueError("FILE_RETRY_NOT_CURRENT")
+        if not pending:
+            return {"status": "ALREADY_COMPLETE", "run_id": parent_run_id, "planned": len(all_plans),
+                    "pending": 0, "network": False}
+        if not {"product_updates.csv", "listing_products.csv", "detail_fetch.jsonl"} <= set(proof["snapshot_files"]):
+            raise ValueError("FILE_DETAIL_RETRY_EVIDENCE_UNSEALED")
     started = madrid_now()
     retry_id = f"detail-retry_{started.strftime('%Y%m%d_%H%M%S')}"
     retry_dir = parent / "detail_retries" / retry_id

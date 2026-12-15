@@ -300,3 +300,7 @@ tests/test_no_resolution_outcome.py
 tests/test_terminology_conflict_outcome.py
 tests/test_workflow_translation_claim_resume.py
 tests/test_file_pipeline.py
+tests/test_lite_candidate.py
+tests/test_lite_integration.py
+tests/test_colour_catcher_form_qa.py
+tests/test_file_semantic_review.py

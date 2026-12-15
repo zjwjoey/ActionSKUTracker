@@ -216,7 +216,15 @@ def enrich_dictionary(cfg: dict[str, Any], *, run_id: str) -> dict[str, Any]:
     else:
         snapshot = _snapshot_for_run(cfg, run_id)
     report = _validate_formal_snapshot(snapshot, run_id)
-    snapshot_rows = _read_csv(snapshot / "products_normalized.csv")
+    from .lite import store
+    if file_pipeline_enabled(cfg) and store.enabled(cfg):
+        from .operations.file_services import current_source
+        live = current_source(cfg)
+        if live.run_id != run_id:
+            raise DictionaryEnrichmentError("LITE_DICTIONARY_SOURCE_CHANGED")
+        snapshot_rows = live.records
+    else:
+        snapshot_rows = _read_csv(snapshot / "products_normalized.csv")
     records = {_text(row.get("sku")): _record_from_snapshot(row) for row in snapshot_rows if _text(row.get("sku"))}
     if len(records) != len(snapshot_rows):
         raise DictionaryEnrichmentError("SNAPSHOT_DUPLICATE_OR_EMPTY_SKU")

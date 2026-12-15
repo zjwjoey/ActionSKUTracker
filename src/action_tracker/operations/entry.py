@@ -21,6 +21,13 @@ def run_production(cfg: dict[str, Any], *, business_date: str, resume: bool = Fa
                    dry_run: bool = False, no_network: bool = False, run_id: str | None = None) -> dict[str, Any]:
     from .file_pipeline import enabled, run_file_daily
     if enabled(cfg):
+        if resume and run_id and not from_step and not dry_run:
+            from .file_services import current_source
+            source = current_source(cfg)
+            if source.run_id != run_id or source.export_date != business_date:
+                raise ValueError("FILE_RESUME_NOT_COMMITTED_HEAD")
+            return {"state": "ALREADY_COMMITTED", "run_id": run_id, "sku_count": len(source.records),
+                    "commit_id": source.source_commit_id, "network": False, "exit_code": 0}
         if resume or from_step or dry_run or no_network or run_id:
             raise ValueError("FILE_PIPELINE_REQUIRES_FRESH_LIVE_RUN")
         return run_file_daily(cfg, business_date=business_date)

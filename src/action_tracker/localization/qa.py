@@ -453,6 +453,31 @@ def _paired_facial_cloth_format(source_text: str, target: str) -> bool:
     return matched > 0 and matched == len(re.findall(r"\bpaño\b", source_text, re.I))
 
 
+def _colour_catcher_form(source: SourceFacts, text: str, target: str) -> bool | None:
+    """On this laundry card Paño identifies the sheet form. Keep the negative cleaning claim."""
+    if source.sku != "3225908" or source.name_es != "Toallitas antitransferencia K2r Colour Catcher":
+        return None
+    pairs = parse_structured_details(text)
+    expected = {
+        "Apto para tipo de aparato": ("Lavadora", "适用机型", "洗衣机"),
+        "Función de limpieza": ("No", "清洁功能", "否"),
+        "Sustancia": ("Paño", "形态", "布片"),
+        "Tipo de cuidado del color – Colada": ("PREVENCIÓN DE LA PÉRDIDA DE COLOR", "颜色护理类型—洗涤", "防止掉色"),
+        "Uso previsto": ("Lavadora", "预定用途", "洗衣机"),
+        "Número del artículo": ("3225908", "商品编号", "3225908"),
+    }
+    if len(re.findall(r"\bpaño\b", text, re.I)) != 1:
+        return None
+    for key, (value, _, _) in expected.items():
+        if [p.value for p in pairs if p.key == key] != [value]:
+            return None
+    translated = parse_structured_details(target)
+    if len(translated) != len(pairs) or re.search("清洁布|抹布|擦布|湿布", target):
+        return False
+    return all((right.key, right.value) == expected[left.key][1:]
+               for left, right in zip(pairs, translated) if left.key in expected)
+
+
 def _din_standard_scan_view(text: str) -> str:
     """Keep all digits exact, allowing the separator in DIN 13164."""
     return re.sub(r"(?<![A-Za-z0-9_/-])DIN[ \t]+(?=13164(?![A-Za-z0-9_/-]))", "DIN", text)
@@ -1932,9 +1957,13 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                 if (not represented and field_name == "details" and source_term.casefold() == "madera"
                         and _source_term_only_in_phrases(source_text, r"\bmadera\b", r"\bmadera\s+MDF\b")):
                     represented = _paired_mdf_material(source_text, target, allow_literal=True)
-            if (not represented and field_name == "details" and fact_type == "PRODUCT_TYPE"
+            if (field_name == "details" and fact_type == "PRODUCT_TYPE"
                     and source_term.casefold() == "paño" and canonical == "清洁布"):
-                represented = _paired_facial_cloth_format(source_text, target)
+                form = _colour_catcher_form(source, source_text, target)
+                if form is not None:
+                    represented = form
+                elif not represented:
+                    represented = _paired_facial_cloth_format(source_text, target)
             if source_term.casefold() in {"goma", "gomas"} and canonical == "橡皮擦":
                 affirmative_target = re.sub(
                     r"(?:不含|没有|无|非|不是)\s*橡皮(?:擦)?|橡皮(?:筋|圈|带)", "", target)

@@ -48,11 +48,14 @@ class ArtifactService:
             members = [str(r[0]) for r in db.execute("SELECT official_sku FROM selection_members WHERE selection_id=? ORDER BY ordinal,official_sku", (selection_id,))]
             source = db.execute("SELECT source_commit_id FROM selection_sets WHERE selection_id=?", (selection_id,)).fetchone()
             artifact_source = db.execute("SELECT commit_id FROM commit_batches WHERE status='COMMITTED' ORDER BY committed_at DESC LIMIT 1").fetchone()
+        return self._zip(selection_id, image_root, output_path, members, source, artifact_source)
+
+    def _zip(self, selection_id, image_root, output_path, members, source, artifact_source, valid=None):
         output_path.parent.mkdir(parents=True, exist_ok=True); missing=[]; included=[]
         with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for sku in members:
                 path = Path(image_root) / f"{sku}.png"
-                if path.exists(): archive.write(path, arcname=f"{sku}.png"); included.append(sku)
+                if path.exists() and (valid is None or sku in valid): archive.write(path, arcname=f"{sku}.png"); included.append(sku)
                 else: missing.append(sku)
             archive.writestr("manifest.json", json.dumps({"selection_id":selection_id,"selection_source_commit_id":source[0] if source else None,"artifact_source_commit_id":artifact_source[0] if artifact_source else None,"requested_members":members,"included_members":included,"excluded_members":missing,"exclusion_reason":"IMAGE_NOT_AVAILABLE" if missing else None},ensure_ascii=False,indent=2))
         manifest_path = output_path.with_name(output_path.name + ".manifest.json")
@@ -70,6 +73,9 @@ class ArtifactService:
             source = db.execute("SELECT source_commit_id FROM selection_sets WHERE selection_id=?", (selection_id,)).fetchone()
             artifact_source = db.execute("SELECT commit_id FROM commit_batches WHERE status='COMMITTED' ORDER BY committed_at DESC LIMIT 1").fetchone()
             rows = ExtractionService(self.db_path).execute({"skus": members, "statuses": ["CURRENT", "MISSING", "OFFLINE", "HISTORICAL", "HISTORICAL_ONLY", "UNKNOWN"], "limit": 10000}, connection=db).items
+        return self._csv(selection_id, output_path, members, source, artifact_source, rows)
+
+    def _csv(self, selection_id, output_path, members, source, artifact_source, rows):
         by_sku = {str(row["official_sku"]): row for row in rows}; missing = [sku for sku in members if sku not in by_sku]
         output_path.parent.mkdir(parents=True, exist_ok=True)
         fields = ["official_sku","name_es","zh_name","status","current_price","original_price","product_url","last_seen_at","image_status","localization_status"]

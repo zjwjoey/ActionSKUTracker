@@ -43,14 +43,18 @@ def audit_current(cfg: Mapping[str, Any], *, run_id: str | None = None, records:
     if file_pipeline_enabled(cfg):
         from ..excel.reader import load_current
         from ..exporting.dictionary_join import load_dictionary_context
+        from ..operations.file_delta import master_source
         generation, _, proof = read_current(cfg)
         if records is not None or (run_id is not None and run_id != proof["run_id"]):
             raise ValueError("FILE_LOCALIZATION_REQUIRES_COMMITTED_CURRENT_SOURCE")
         load_dictionary_context(cfg)
         run_id = proof["run_id"]
         file_commit_id = proof.get("generation_id", run_id)
+        from ..lite import store
+        source_rows = (store.records(cfg,generation,proof,for_review=True) if store.enabled(cfg)
+                       else load_current(master_source(generation, proof)).values())
         records = [{**row, "source_run_id": run_id, "source_commit_id": file_commit_id}
-                   for row in load_current(generation / "Action_Master.xlsx").values()]
+                   for row in source_rows]
         # Expose workbook text for review without promoting it to an approval.
         existing = {str(row["sku"]): {key: row.get(key) for key in LOCALIZATION_FIELDS}
                     for row in records}

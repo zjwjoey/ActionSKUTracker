@@ -7,6 +7,9 @@ rule names only; future rule changes are made here and carry ``RULE_VERSION``.
 from __future__ import annotations
 
 
+DELIVERY_NOTE_RULE_VERSION = "1.1"
+
+
 def clean_review_notes(value, *, remarks=False, language="zh"):
     """Remove bounded internal delivery annotations, preserving ordinary facts.
 
@@ -22,9 +25,11 @@ def clean_review_notes(value, *, remarks=False, language="zh"):
         r"^\s*【?(?:原有来源待核|详情待核|复核(?:[·：:]|】)|来源异常|原文异常|来源物态异常|物态来源异常|"
         r"来源冲突|来源待核|详情待核|来源不确定|未发布旧中文|核对依据|表内已修正|字段已修|"
         r"(?:中文品名|中文分类[12]|中文规格|中文单价|中文描述|中文产品详情)待审核)", re.I)
-    spanish = re.compile(r"^\s*(?:Revisar texto de origen|pendiente de (?:revisi[oó]n|verificaci[oó]n)|no disponible en el registro fuente)\b", re.I)
+    spanish = re.compile(r"^\s*(?:Revisar texto de origen|pendiente de (?:revisi[oó]n|verificaci[oó]n)|(?:Descripci[oó]n )?no disponible en el registro fuente|Nota de investigaci[oó]n|Conflicto entre (?:detalles|descripci[oó]n|especificaciones))\b", re.I)
     continuation = re.compile(r"^\s*(?:完整异常原文已保留|不得据此推断)")
     review_block = re.compile(
+        r"^【?(?:内部研究(?:备注|说明)?|研究备注|研究说明|官网核对|官网核实|本轮待核项)(?:】|\s*[:：])|"
+        r"(?:详情|描述|规格|品名).{0,60}(?:冲突|不一致|矛盾)|"
         r"待核|待审核|来源异常|来源冲突|复核官方来源|"
         r"(?:来源|字段|译文|描述|详情|规格|品名|类目|原文).{0,80}复核|"
         r"【(?:待复核|[^】]{0,20}(?:复核|待确认|缺源|西语原文))|"
@@ -32,6 +37,7 @@ def clean_review_notes(value, *, remarks=False, language="zh"):
         r"纸叶与单双面页数的来源口径|标准中文与准确纤维材质|旧.*表述已修正)")
     business_note = re.compile(
         r"^\s*(?:(?:在售|不在售|新品|促销|可持续)(?:$|[:：])|在售状态[:：]|官网官方标签[:：]|"
+        r"(?:Estado|Etiquetas oficiales|Descuento calculado)[:：]|(?:Nuevo|Promoción|Sostenible)$|"
         r"折扣[:：]|警告[:：]|注意[:：]|不得用于|材质[:：]|颜色[:：]|型号[:：]|数量[:：])")
     parts = re.split(r"([;；|｜\r\n]+)", value)
     kept = []; delimiter = ""; removed = False; following_note = False; in_review_block = False
@@ -40,10 +46,10 @@ def clean_review_notes(value, *, remarks=False, language="zh"):
             delimiter = part
             continue
         is_note = bool(internal.match(part)) if language == "zh" else bool(spanish.match(part))
-        if remarks and language == "zh":
+        if remarks:
             if business_note.match(part.strip()):
                 in_review_block = False
-            elif is_note or review_block.search(part.strip()) or in_review_block:
+            elif review_block.search(part.strip()) or in_review_block or (language == "zh" and is_note):
                 in_review_block = True
                 is_note = True
         if (remarks or language == "zh") and (is_note or (following_note and continuation.match(part))):

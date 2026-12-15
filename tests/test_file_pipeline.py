@@ -186,7 +186,10 @@ def test_file_extraction_filters_and_paginates_current_evidence(monkeypatch):
         file_current.extract_file_current({}, ExtractionQuery(has_image=False))
 
 
-def test_approved_file_patch_is_atomic_and_replay_safe(file_cfg, monkeypatch):
+@pytest.mark.parametrize("compact", [False, True])
+def test_approved_file_patch_is_atomic_and_replay_safe(file_cfg, monkeypatch, compact):
+    from action_tracker.operations.file_delta import master_source
+    file_cfg["file_pipeline"]["compact_revisions"] = compact
     from types import SimpleNamespace
     from action_tracker.excel.reader import load_current
     from action_tracker.exporting.difference_whitelist import value_hash
@@ -194,6 +197,16 @@ def test_approved_file_patch_is_atomic_and_replay_safe(file_cfg, monkeypatch):
     from action_tracker.operations import file_localization, file_release
     from action_tracker.services.hashing import localization_field_source_hash
 
+    # File-only approval and replay must work with no SQLite adapter installed.
+    import builtins
+    real_import = builtins.__import__
+
+    def guard_import(name, *args, **kwargs):
+        if name in {"lite", "lite.store", "action_tracker.lite", "action_tracker.lite.store"}:
+            raise AssertionError("file-only approval imported the SQLite adapter")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guard_import)
     initial_path = file_cfg["paths"]["master"]
     wb = openpyxl.load_workbook(initial_path)
     ws = wb["01_SKU_ZH_CURRENT"]
@@ -220,6 +233,12 @@ def test_approved_file_patch_is_atomic_and_replay_safe(file_cfg, monkeypatch):
              "fields": [{"sku": "1234567", "field": "name", "target": "杯子", "decision": "CORRECTED", "risk": "LOW",
                          "review_note": "same source concept", "before_sha256": value_hash("水杯"),
                          "target_sha256": value_hash("杯子"), "source_hash": localization_field_source_hash(row, "name")}]}
+    patch["fields"][0]["semantic_review"] = {
+        "reviewer": "agent:fixture", "sku": "1234567", "field": "name", "basis": "Vaso means 杯子.",
+        "verdict": "MEANING_MATCH", "conflict": False, "evidence_sufficient": True,
+        "source_hash": localization_field_source_hash(row, "name"),
+        "context_hash": file_localization.localization_source_hash(row), "target_sha256": value_hash("杯子"),
+    }
     path = file_cfg["project_root"] / "patch.json"
     file_pipeline._write_json(path, patch)
     args = dict(run_id=run, approval_path=path, approval_sha256=file_pipeline._digest(path))
@@ -231,7 +250,9 @@ def test_approved_file_patch_is_atomic_and_replay_safe(file_cfg, monkeypatch):
     current, same_snapshot, changed_manifest = file_pipeline.read_current(file_cfg)
     assert same_snapshot == snapshot and manifest["snapshot_files"] == changed_manifest["snapshot_files"]
     assert load_current(prior / "Action_Master.xlsx")["1234567"]["name_zh"] == "水杯"
-    new = load_current(current / "Action_Master.xlsx")["1234567"]
+    new = load_current(master_source(current, changed_manifest))["1234567"]
+    assert (current / "master.delta").exists() == compact
+    assert (current / "Action_Master.xlsx").exists() != compact
     assert new["name_zh"] == "杯子"
     proven, = file_release.bind_approved_translations(file_cfg, (new,), generation=current)
     assert proven["zh_field_provenance"]["name"]["review_status"] == "APPROVED"
@@ -239,6 +260,16 @@ def test_approved_file_patch_is_atomic_and_replay_safe(file_cfg, monkeypatch):
     file_pipeline._write_json(pointer, original_pointer)
     assert file_localization.apply_file_localization(file_cfg, **args)["status"] == "APPLIED"
     assert file_pipeline.read_current(file_cfg)[0] == current
+    if compact:
+        delta = current / "master.delta"
+        saved = delta.read_bytes()
+        delta.write_bytes(saved[:-9])
+        with pytest.raises(ValueError):
+            file_pipeline.read_current(file_cfg)
+        delta.write_bytes(saved)
+        file_pipeline.run_file_daily(file_cfg, business_date="2026-12-14")
+        next_base = file_pipeline.read_current(file_cfg)[0]
+        assert load_current(next_base / "Action_Master.xlsx")["1234567"]["name_zh"] == "杯子"
 
 
 def test_title_repair_preserves_standalone_size_and_does_not_restore_brand_fragment():

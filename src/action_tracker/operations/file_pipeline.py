@@ -23,6 +23,7 @@ _FILES = {
 }
 _SNAPSHOT_FILES = ("run_report.json", "qa_report.json", "products_normalized.csv")
 _DELTA_FILE = "sku_delta.csv"
+_DETAIL_FILES = ("product_updates.csv", "listing_products.csv", "detail_fetch.jsonl")
 _APPROVALS_FILE = "localization_approvals.json"
 _PATCH_FILE = "localization_patch.json"
 
@@ -37,8 +38,8 @@ def _root(cfg: dict) -> Path:
     if (cfg.get("sqlite_backup_v1") or {}).get("enabled") is not False:
         raise ValueError("FILE_PIPELINE_REQUIRES_SQLITE_BACKUP_DISABLED")
     root = Path(cfg["project_root"]).resolve()
-    protected = Path("F:/ActionSKUTracker").resolve()
-    if root == protected or root.is_relative_to(protected):
+    protected = ("F:/ActionSKUTracker", "F:/Action_Master", "F:/按日期整理")
+    if any(root.is_relative_to(Path(path).resolve()) for path in protected):
         raise ValueError("FILE_PIPELINE_REQUIRES_ISOLATED_DATA_ROOT")
     for name, path in cfg["paths"].items():
         if isinstance(path, Path) and not path.resolve().is_relative_to(root):
@@ -95,10 +96,34 @@ def _check_master(path: Path, expected_count: int) -> None:
         raise ValueError("FILE_PIPELINE_MASTER_SKU_PARITY_FAILED")
 
 
+def verify_generation(generation, manifest, names):
+    from .file_delta import base_dir, master_source
+    base = base_dir(generation, manifest)
+    files = manifest["files"]
+    if base == generation:
+        return _matching_files(generation, files, names)
+    if set(files) != set(names) or not _RUN_ID.fullmatch(manifest["run_id"]):
+        raise ValueError("FILE_PIPELINE_INCOMPLETE_MANIFEST")
+    states = [name for name in _FILES.values() if name != _FILES["master"]]
+    other = [name for name in names if name not in _FILES.values()]
+    _matching_files(base, {k: files[k] for k in states}, states)
+    _matching_files(generation, {k: files[k] for k in other}, other)
+    master_source(generation, manifest)
+
+
 def read_current(cfg: dict) -> tuple[Path, Path, dict]:
     """Resolve the published generation and reject incomplete or changed proof."""
     root = _root(cfg)
-    pointer = _json(root / "current.json")
+    if cfg["file_pipeline"].get("lite_database") is True:
+        from ..lite.store import head
+        pointer = head(cfg)
+    else:
+        pointer = _json(root / "current.json")
+    return read_generation(cfg, pointer)
+
+
+def read_generation(cfg, pointer):
+    root = _root(cfg)
     run_id = pointer.get("run_id")
     if pointer.get("contract") != _CONTRACT or not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ValueError("FILE_PIPELINE_POINTER_INVALID")
@@ -109,7 +134,7 @@ def read_current(cfg: dict) -> tuple[Path, Path, dict]:
     if generation.resolve() != generation:
         raise ValueError("FILE_PIPELINE_GENERATION_ALIAS")
     manifest_path = generation / "commit.json"
-    if _digest(manifest_path) != pointer.get("manifest_sha256"):
+    if manifest_path.resolve() != manifest_path or _digest(manifest_path) != pointer.get("manifest_sha256"):
         raise ValueError("FILE_PIPELINE_MANIFEST_CHANGED")
     manifest = _json(manifest_path)
     if (manifest.get("contract") != _CONTRACT or manifest.get("run_id") != run_id or manifest.get("date") != run_id[:10]
@@ -119,9 +144,10 @@ def read_current(cfg: dict) -> tuple[Path, Path, dict]:
     names = [*_FILES.values(), *(name for name in (_APPROVALS_FILE, _PATCH_FILE) if name in manifest["files"])]
     if generation_id != run_id and not {_APPROVALS_FILE, _PATCH_FILE}.issubset(names):
         raise ValueError("FILE_PIPELINE_REVISION_EVIDENCE_MISSING")
-    _matching_files(generation, manifest["files"], names)
+    verify_generation(generation, manifest, names)
     snapshot_files = manifest["snapshot_files"]
     names = (*_SNAPSHOT_FILES, _DELTA_FILE) if _DELTA_FILE in snapshot_files else _SNAPSHOT_FILES
+    names = (*names, *(n for n in _DETAIL_FILES if n in snapshot_files))
     _matching_files(snapshot, snapshot_files, names)
     return generation, snapshot, manifest
 
@@ -139,14 +165,23 @@ def run_file_daily(cfg: dict, *, business_date: str) -> dict:
     lock.acquire(run_id, command="file-production-run")
     try:
         prior_metrics = ()
+        previous = None
         approvals = None
-        if (root / "current.json").exists():
+        lite = cfg["file_pipeline"].get("lite_database") is True
+        if lite:
+            from ..lite.store import database, check_seed
+        if (root / "current.json").exists() or (lite and database(cfg).exists()):
             prior, _, manifest = read_current(cfg)
+            previous = manifest
+            if lite:
+                check_seed(cfg, prior, manifest)
             if business_date == manifest["date"]:
                 return {"run_id": manifest["run_id"], "state": "ALREADY_COMMITTED", "exit_code": 0}
             if business_date < manifest["date"]:
                 raise ValueError("FILE_PIPELINE_DATE_BEFORE_CURRENT")
-            seed = {key: prior / relative for key, relative in _FILES.items()}
+            from .file_delta import base_dir, master_source
+            seed = {key: base_dir(prior, manifest) / relative for key, relative in _FILES.items()}
+            seed["master"] = master_source(prior, manifest)
             prior_metrics = manifest.get("collection_history", ())
             if _APPROVALS_FILE in manifest["files"]:
                 approvals = prior / _APPROVALS_FILE
@@ -160,7 +195,10 @@ def run_file_daily(cfg: dict, *, business_date: str) -> dict:
         for key, relative in _FILES.items():
             destination = stage / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if seed[key].is_file():
+            if not isinstance(seed[key], Path):
+                with destination.open("xb") as output:
+                    shutil.copyfileobj(seed[key], output)
+            elif seed[key].is_file():
                 shutil.copyfile(seed[key], destination)
             elif key == "translations":
                 destination.write_text("", encoding="utf-8")
@@ -190,10 +228,15 @@ def run_file_daily(cfg: dict, *, business_date: str) -> dict:
             files.append(_APPROVALS_FILE)
         manifest = {"contract": _CONTRACT, "collection_history": history, "run_id": run_id, "date": business_date,
                     "sku_count": count, "files": {name: _digest(stage / name) for name in files},
-                    "snapshot_files": {name: _digest(snapshot / name) for name in (*_SNAPSHOT_FILES, _DELTA_FILE)}}
+                    "snapshot_files": {name: _digest(snapshot / name) for name in (
+                        *_SNAPSHOT_FILES, _DELTA_FILE, *(f for f in _DETAIL_FILES if (snapshot / f).is_file()))}}
         _write_json(stage / "commit.json", manifest)
-        _write_json(root / "current.json", {"contract": _CONTRACT, "run_id": run_id,
-                                           "manifest_sha256": _digest(stage / "commit.json")})
+        pointer = {"contract": _CONTRACT, "run_id": run_id, "manifest_sha256": _digest(stage / "commit.json")}
+        if lite:
+            from ..lite.store import publish
+            outcome["lite"] = publish(cfg, pointer, parent=previous)
+        else:
+            _write_json(root / "current.json", pointer)
         return {**outcome, "state": "SUCCESS", "sku_count": count, "exit_code": 0,
                 "master": str(paths["master"])}
     finally:

@@ -21,15 +21,24 @@ def write_catalog_xlsx(
     image_root: Path | None = None,
     embed_images: bool = False,
     image_eligibility: Mapping[str, bool] | None = None,
+    preserve_annotations: bool = False,
 ) -> dict[str, Any]:
     """原子写入单工作表商品清单。调用方负责所有业务校验。"""
+    from .repair_rules import clean_review_notes
+
     materialized = list(rows)
+    note_index = headers.index("备注") if "备注" in headers else None
     workbook = openpyxl.Workbook()
     ws = workbook.active
     ws.title = str(workbook_format.get("sheet_name") or "商品全量")
     ws.append(headers)
     for row in materialized:
-        ws.append([row.get(header) for header in headers])
+        # Direct business deliveries can originate from already annotated workbooks.
+        values = [row.get(header) for header in headers]
+        if not preserve_annotations and note_index is not None:
+            note = clean_review_notes(values[note_index], remarks=True, language="zh")
+            values[note_index] = clean_review_notes(note, remarks=True, language="es")
+        ws.append(values)
 
     header_cfg = workbook_format.get("header") or {}
     fill = PatternFill("solid", fgColor=str(header_cfg.get("fill") or "1F4E78"))

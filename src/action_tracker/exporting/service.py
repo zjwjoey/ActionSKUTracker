@@ -174,21 +174,23 @@ class FinalZhProjection:
     delivery_note_cleanup: dict[str, Any] | None = None
 
 
-def _clean_delivery_notes(cfg, rows, *, language, report=None):
+def _clean_delivery_notes(cfg, rows, *, language, report=None, business=False):
     """Explicit delivery-only policy shared by Catalog and Template1."""
-    from .repair_rules import clean_review_notes
+    from .repair_rules import DELIVERY_NOTE_RULE_VERSION, clean_review_notes
     from .repair_report import RepairEvent
     enabled = (cfg.get("export_delivery") or {}).get("remove_review_notes", False)
     if not isinstance(enabled, bool):
         raise ExportValidationError("DELIVERY_NOTE_POLICY_MUST_BE_BOOLEAN")
-    if not enabled:
+    if not enabled and not business:
         return rows, None
     output = [dict(row) for row in rows]; changes = []
-    columns = ("备注",) if language == "es" else ("备注", "标题", "分类1", "分类2", "规格", "描述", "产品详情")
+    columns = ("备注",) if language == "es" or not enabled else ("备注", "标题", "分类1", "分类2", "规格", "描述", "产品详情")
     for row in output:
         for column in columns:
             before = row.get(column)
             after = clean_review_notes(before, remarks=column == "备注", language=language)
+            if business and column == "备注":
+                after = clean_review_notes(after, remarks=True, language="es" if language == "zh" else "zh")
             if before == after:
                 continue
             row[column] = after
@@ -197,7 +199,7 @@ def _clean_delivery_notes(cfg, rows, *, language, report=None):
             if report is not None:
                 report.events.append(RepairEvent(sku=change["sku"], field=column, source_field="delivery_note",
                     source=before, source_hash=hashlib.sha256(str(before).encode()).hexdigest(),
-                    before=before, after=after, rule="DELIVERY_REVIEW_NOTE_CLEANUP", rule_version="1.0"))
+                    before=before, after=after, rule="DELIVERY_REVIEW_NOTE_CLEANUP", rule_version=DELIVERY_NOTE_RULE_VERSION))
     return output, {"policy": "EXPLICIT_DELIVERY_REVIEW_NOTE_CLEANUP_V1", "changed_cells": len(changes),
                     "changes": changes, "does_not_waive_qa_or_approval": True}
 
@@ -241,7 +243,7 @@ def build_final_zh_projection(
             unresolved_brand_ids = unresolved_brand_ids_for_records(source.records, dictionary)
     except DictionaryJoinError as exc:
         raise ExportValidationError(str(exc)) from exc
-    rows, note_cleanup = _clean_delivery_notes(cfg, rows, language="zh", report=report)
+    rows, note_cleanup = _clean_delivery_notes(cfg, rows, language="zh", report=report, business=mode == PRODUCTION_RELEASE)
     validate_zh_rows_against_source(rows, source.records)
     validate_output_rows(rows)
     # Finalize can discover empty targets. It must run before the audit and
@@ -349,11 +351,12 @@ def _export_catalog_impl(
             raise ExportValidationError("RESEARCH_RELEASE_REQUIRES_SQLITE_APPLIED_SOURCE")
     artifact_source_commit_id = source.source_commit_id or _commit_id_for_run(_database_path(cfg), source.run_id)
     selection_source_commit_id = None
-    if selection_id and source.kind == "FILE_CURRENT":
-        raise ExportValidationError("FILE_EXPORT_SELECTION_REQUIRES_FILE_SELECTION_EVIDENCE")
+    if selection_id and research_release and source.kind == "FILE_CURRENT":
+        raise ExportValidationError("FILE_STRICT_RELEASE_REQUIRES_FULL_CATALOG")
     if selection_id:
         from ..extraction.selections import SelectionService
-        selection = SelectionService(_database_path(cfg)).get(selection_id)
+        from ..extraction.file_lists import FileLists
+        selection = (FileLists(cfg, "selection") if source.kind == "FILE_CURRENT" else SelectionService(_database_path(cfg))).get(selection_id)
         if not selection:
             raise ExportValidationError(f"SELECTION_NOT_FOUND: {selection_id}")
         members = set(selection["members"]); source_skus = {str(r.get("sku") or "") for r in source.records}
@@ -376,7 +379,7 @@ def _export_catalog_impl(
         validate_spanish_source_fields(source.records)
         rows = build_es_rows(source.records)
         es_projection_report = build_es_projection_report(source.records, rows)
-        rows, delivery_note_cleanup = _clean_delivery_notes(cfg, rows, language="es")
+        rows, delivery_note_cleanup = _clean_delivery_notes(cfg, rows, language="es", business=release_mode == PRODUCTION_RELEASE)
     elif language == "zh":
         projection_cfg = cfg
         if release_mode == ANNOTATED_RELEASE and annotation_plan.get('from_tracking') is True:
@@ -465,6 +468,7 @@ def _export_catalog_impl(
             image_root=image_root,
             embed_images=not no_images,
             image_eligibility=image_eligibility,
+            preserve_annotations=True,  # Already projected and audited above.
         )
         _verify_written_workbook(preview_path, headers=headers, expected_skus=expected_skus,
                                  expect_images=not no_images, expected_image_count=image_stats["embedded_count"],
@@ -568,7 +572,8 @@ def _export_catalog_impl(
         )
         if selection_id:
             from ..delivery.artifacts import ArtifactService
-            ArtifactService(_database_path(cfg)).record(
+            from ..extraction.file_lists import FileArtifacts
+            (FileArtifacts(cfg) if source.kind == "FILE_CURRENT" else ArtifactService(_database_path(cfg))).record(
                 artifact_id=f"artifact_{hashlib.sha256((str(output_path)+source.run_id).encode()).hexdigest()[:16]}",
                 artifact_type="XLSX", file_path=output_path, row_count=len(rows), selection_id=selection_id,
                 profile_id=profile.profile_id, language=language,
@@ -750,6 +755,7 @@ def resolve_formal_source(
                 or qa.get("passed") is not True or qa.get("state") not in policy.get("allowed_qa_states", ())):
             raise ExportValidationError("FILE_EXPORT_SOURCE_QA_BLOCKED")
         from ..operations.file_collection_quality import review_collection
+        from ..operations.file_delta import master_source
         from ..operations.file_release import bind_approved_translations
         # Re-run the historical gate before a file generation becomes a
         # formal export source, including older pilot commit manifests.
@@ -761,10 +767,14 @@ def resolve_formal_source(
         if quality.state not in {"COLLECTION_OK", "COLLECTION_WARN"}:
             raise ExportValidationError(f"FILE_EXPORT_COLLECTION_QUALITY_BLOCKED:{quality.state}")
         try:
-            records = bind_approved_translations(
-                cfg, tuple(load_current(generation / "Action_Master.xlsx").values()),
-                generation=generation if "localization_approvals.json" in commit["files"] else None,
-            )
+            from ..lite import store
+            if store.enabled(cfg):
+                records = store.records(cfg, generation, commit, delivery=True)
+            else:
+                records = bind_approved_translations(
+                    cfg, tuple(load_current(master_source(generation, commit)).values()),
+                    generation=generation if "localization_approvals.json" in commit["files"] else None,
+                )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise ExportValidationError(f"FILE_EXPORT_LOCALIZATION_EVIDENCE_INVALID:{exc}") from exc
         if len(records) != commit["sku_count"]:
@@ -1212,6 +1222,9 @@ def _resolve_image_eligibility(
         current_url = str(record.get("image_url") or "").strip()
         asset = manifest.records.get(sku)
         eligible = bool(asset and current_url and asset.source_image_url == current_url and asset.available)
+        if eligible and (cfg.get("file_pipeline") or {}).get("lite_database") is True:
+            eligible = (record.get("image_path")==asset.master_image_path and
+                        record.get("image_sha256")==asset.master_hash)
         if eligible:
             master = Path(asset.master_image_path)
             if not master.is_absolute():

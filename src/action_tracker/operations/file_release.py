@@ -11,6 +11,7 @@ from ..excel.reader import read_event_history, read_price_history
 from ..localization.provenance import coerce_field_provenance
 from ..localization.release_gate import PROVENANCE_FIELDS
 from ..services.hashing import localization_field_source_hash, localization_source_hash
+from .file_delta import base_dir, master_source
 from .file_pipeline import _APPROVALS_FILE, _digest, _json, read_current
 
 
@@ -50,10 +51,72 @@ def bind_approved_translations(cfg: dict, records: tuple[dict, ...], *, generati
             except ValueError:
                 continue
             if evidence.get("source_hash") == expected:
+                if "semantic_review" in evidence:
+                    from .file_localization import semantic_review_matches
+                    if not semantic_review_matches(evidence["semantic_review"], row, str(row["sku"]),
+                                                   canonical, row.get(field), evidence.get("approved_by")):
+                        continue
                 trusted[canonical] = {**{k: v for k, v in evidence.items() if k != "target"}, "value": row.get(field)}
         row["zh_field_provenance"] = trusted
         result.append(row)
     return tuple(result)
+
+
+def verified_historical_skus(db, catalog):
+    """History alone cannot establish identity. Require sealed and stored identity and dates."""
+    from datetime import date
+
+    result = set()
+    for sku, first, last in db.execute(
+        """SELECT p.official_sku,s.first_seen,s.last_seen
+           FROM products p JOIN sku_state s USING(official_sku)
+           WHERE s.status='HISTORICAL' AND s.last_seen_run IS NULL"""
+    ):
+        fact = catalog.get(sku)
+        if (not fact or fact.get("identity_type") != "OFFICIAL_SKU"
+                or fact.get("sku") != sku or not sku.isascii() or not sku.isdigit()
+                or not first or not last or fact.get("first_seen") != first
+                or fact.get("last_seen") != last):
+            continue
+        try:
+            if date.fromisoformat(first).isoformat() == first and date.fromisoformat(last).isoformat() == last and first <= last:
+                result.add(sku)
+        except ValueError:
+            continue
+    return result
+
+
+def proxy_risk_issues(cfg, generation, manifest):
+    """Check already-applied proxy changes against the sealed daily baseline at release."""
+    from ..excel.reader import load_current
+    from ..localization.contracts import CANONICAL_TO_ZH
+    from .file_localization import owner_review_reason, semantic_review_matches
+    from .file_pipeline import read_generation
+
+    if _APPROVALS_FILE not in manifest["files"] or generation.name == manifest["run_id"]:
+        return []
+    approvals = _json(generation / _APPROVALS_FILE)["records"]
+    changes = [(sku, field, entry) for sku, row in approvals.items()
+               for field, entry in row["fields"].items()
+               if entry.get("approval_mode") == "OWNER_AUTHORIZED_PROXY"]
+    if not changes:
+        return []
+    daily = generation.parent / manifest["run_id"]
+    base, _, proof = read_generation(cfg, {
+        "contract": manifest["contract"], "run_id": manifest["run_id"],
+        "manifest_sha256": _digest(daily / "commit.json"),
+    })
+    if proof["snapshot_files"] != manifest["snapshot_files"]:
+        raise ValueError("FILE_LOCALIZATION_DAILY_EVIDENCE_CHANGED")
+    original = load_current(master_source(base, proof))
+    issues = []
+    for sku, field, entry in changes:
+        reason = owner_review_reason(field, original[sku].get(CANONICAL_TO_ZH[field]), entry["target"])
+        if reason or "semantic_review" in entry:
+            if not semantic_review_matches(entry.get("semantic_review"), original[sku], sku, field,
+                                           entry["target"], entry.get("approved_by")):
+                issues.append(f"SEMANTIC_REVIEW_REQUIRED:{sku}:{field}:{reason or 'CONTEXT'}")
+    return issues
 
 
 def audit_file_master(cfg: dict, records: tuple[dict, ...], *, run_id: str, source_commit_id: str) -> dict:
@@ -61,7 +124,7 @@ def audit_file_master(cfg: dict, records: tuple[dict, ...], *, run_id: str, sour
     generation, _, manifest = read_current(cfg)
     if manifest["run_id"] != run_id or manifest.get("generation_id", run_id) != source_commit_id:
         raise ValueError("FILE_RELEASE_SOURCE_CHANGED")
-    issues = []
+    issues = proxy_risk_issues(cfg, generation, manifest)
     for row in records:
         sku = row["sku"]
         current_ok, current = _coerce_optional_price(row.get("current_price"))
@@ -87,8 +150,14 @@ def audit_file_master(cfg: dict, records: tuple[dict, ...], *, run_id: str, sour
                 issues.append(f"FIELD_PROVENANCE_MISSING:{sku}:{canonical}")
             elif not metadata.get("source_hash"):
                 issues.append(f"SOURCE_HASH_MISSING:{sku}:{canonical}")
-    known = set(state.load_known_skus(generation / "state")) | {str(row["sku"]) for row in records}
-    master = generation / "Action_Master.xlsx"
+    known = set(state.load_known_skus(base_dir(generation, manifest) / "state")) | {str(row["sku"]) for row in records}
+    master = master_source(generation, manifest)
+    if cfg["file_pipeline"].get("lite_database") is True:
+        from ..lite import store
+        from ..excel.reader import load_long_term_official
+        catalog = load_long_term_official(master)
+        with store.reading(cfg, generation) as db:
+            known.update(verified_historical_skus(db, catalog))
     for history, code in ((read_price_history(master), "ORPHAN_FORMAL_PRICE_HISTORY"),
                           (read_event_history(master), "ORPHAN_FORMAL_EVENT_HISTORY")):
         for row in history:

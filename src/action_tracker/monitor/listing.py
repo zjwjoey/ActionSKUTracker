@@ -199,6 +199,17 @@ def _wait_for_grid(browser, tries: int = 12) -> bool:
     return False
 
 
+def _read_rendered_cards(page, seen):
+    """A grid link can precede card hydration. Recheck the DOM, never replay a challenge."""
+    for delay in (0, 500, 1500):
+        if delay:
+            page.wait_for_timeout(delay)
+        cards = page.evaluate(_EXTRACT_JS)
+        if any(str(card.get("sku") or "").isdigit() and str(card["sku"]) not in seen for card in cards):
+            return cards
+    return []
+
+
 def scan_category(browser, cat: str, cat_url: str, max_pages: int | None = None,
                   goto_retries: int = 3, include_coverage: bool = False):
     """扫描单个类目全部分页，返回轻量商品列表。
@@ -251,7 +262,10 @@ def scan_category(browser, cat: str, cat_url: str, max_pages: int | None = None,
                 page.wait_for_timeout(500)  # 等剩余卡片徽章陆续渲染
             except Exception:
                 pass
-            raw_list = page.evaluate(_EXTRACT_JS)
+            raw_list = _read_rendered_cards(page, seen)
+            if not raw_list:
+                complete = False
+                log.warning("  [%s] 页 %d/%d 无有效新卡片，覆盖证据不完整", cat, p, total)
             added = 0
             for r in raw_list:
                 lp = _to_light(r)

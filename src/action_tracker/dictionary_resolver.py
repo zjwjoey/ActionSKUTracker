@@ -59,6 +59,22 @@ class RecordResolution:
     brand_classification: str = "NONE"
 
 
+def resolve_batch(records, context):
+    """Pin one dictionary per audit. Keep SKU-specific overlays private."""
+    if not _versioned(context):
+        return [resolve_record(dict(row), context) for row in records]
+    from .localization.knowledge import KnowledgeLoader
+    snapshot = KnowledgeLoader(context.directory).load()
+    return [_resolve_record_v1(dict(row), context, snapshot) for row in records]
+
+
+def _versioned(context):
+    return all((context.directory / filename).exists() for filename in (
+        "product_type_dictionary.csv", "detail_key_dictionary.csv",
+        "tech_token_dictionary.csv", "phrase_dictionary.csv",
+    ))
+
+
 def resolve_record(record: dict[str, Any], context: DictionaryContext) -> RecordResolution:
     # Once the versioned Localization Intelligence dictionaries are available,
     # production callers use the single semantic Planner/Validator path.  The
@@ -66,10 +82,7 @@ def resolve_record(record: dict[str, Any], context: DictionaryContext) -> Record
     # versioned files are present.  The compact implementation below remains
     # a compatibility adapter for pre-V1 external dictionaries; it is not
     # used by the V1 audit or PRIMARY export paths.
-    if all((context.directory / filename).exists() for filename in (
-        "product_type_dictionary.csv", "detail_key_dictionary.csv",
-        "tech_token_dictionary.csv", "phrase_dictionary.csv",
-    )):
+    if _versioned(context):
         return _resolve_record_v1(record, context)
     sku = str(record.get("sku") or "").strip()
     product = context.product_by_sku.get(sku, {})
@@ -173,12 +186,12 @@ def resolve_record(record: dict[str, Any], context: DictionaryContext) -> Record
     return RecordResolution(sku, fields, source_hash_status, source_quality, readiness, tuple(dict.fromkeys(reasons)), brand_classification)
 
 
-def _resolve_record_v1(record: dict[str, Any], context: DictionaryContext) -> RecordResolution:
+def _resolve_record_v1(record: dict[str, Any], context: DictionaryContext, snapshot=None) -> RecordResolution:
     """Adapt the V1 LocalizationPlan to the frozen legacy API shape."""
     from .localization.engine import LocalizationEngine
     from .localization.knowledge import KnowledgeLoader
 
-    knowledge = dict(KnowledgeLoader(context.directory).load())
+    knowledge = dict(KnowledgeLoader(context.directory).load() if snapshot is None else snapshot)
     product = context.product_by_sku.get(str(record.get("sku") or "").strip(), {})
     manual = context.manual_by_sku.get(str(record.get("sku") or "").strip(), {})
     knowledge.update({

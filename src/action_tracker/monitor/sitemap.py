@@ -29,6 +29,8 @@ def fetch_sitemap(browser, url: str, timeout_ms: int | None = None) -> SitemapRe
     import datetime as dt
 
     ok = browser.goto(url, timeout_ms=timeout_ms)
+    if not ok:
+        raise RuntimeError("SITEMAP_NAVIGATION_DENIED")
     raw = browser.page.content()
     skus: list[str] = []
     locs: list[str] = []

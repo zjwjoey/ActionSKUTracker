@@ -83,8 +83,8 @@ def export_template1(
         profile = load_profile(cfg, language="es", no_images=True)
         source = resolve_formal_source(cfg, export_date=export_date, requested_run_id=run_id, profile=profile)
         artifact_source_commit_id = source.source_commit_id or _commit_id_for_run(_database_path(cfg), source.run_id)
-        if selection_id and source.kind == "FILE_CURRENT":
-            raise ExportValidationError("FILE_EXPORT_SELECTION_REQUIRES_FILE_SELECTION_EVIDENCE")
+        if selection_id and research_release and source.kind == "FILE_CURRENT":
+            raise ExportValidationError("FILE_STRICT_RELEASE_REQUIRES_FULL_CATALOG")
         history = load_presence_history({**cfg, "history_observation_end_date": export_date})
         historical_skus = set(history.presence_by_sku)
         history = _attach_file_current_observation(history, source)
@@ -92,7 +92,8 @@ def export_template1(
         selection_source_commit_id = None
         if selection_id:
             from ..extraction.selections import SelectionService
-            selection = SelectionService(_database_path(cfg)).get(selection_id)
+            from ..extraction.file_lists import FileLists
+            selection = (FileLists(cfg, "selection") if source.kind == "FILE_CURRENT" else SelectionService(_database_path(cfg))).get(selection_id)
             if not selection: raise ExportValidationError(f"SELECTION_NOT_FOUND: {selection_id}")
             members = set(selection["members"]); source_skus = {str(r.get("sku") or "") for r in records}
             missing = sorted(members - source_skus)
@@ -102,7 +103,7 @@ def export_template1(
         validate_source_records(records, export_date=export_date)
         validate_spanish_source_fields(records)
         es_rows = build_es_rows(records)
-        es_rows, es_note_cleanup = _clean_delivery_notes(cfg, es_rows, language="es")
+        es_rows, es_note_cleanup = _clean_delivery_notes(cfg, es_rows, language="es", business=research_release)
         template_source = ExportSource(
             export_date=source.export_date, run_id=source.run_id, kind=source.kind,
             records=tuple(records), source_master_file_hash=source.source_master_file_hash,
@@ -137,6 +138,8 @@ def export_template1(
             raise
         raise ExportValidationError(str(exc)) from exc
 
+    if selection_id and source.kind == "FILE_CURRENT":
+        history_rows = [r for r in history_rows if r["编号"] in members]
     current_skus = {str(row.get("编号") or "").strip() for row in es_rows}
     if {str(row.get("编号") or "").strip() for row in zh_rows} != current_skus:
         raise ExportValidationError("TEMPLATE1_ES_ZH_SKU_SET_MISMATCH")
@@ -245,7 +248,8 @@ def export_template1(
             temporary.unlink()
     if selection_id:
         from ..delivery.artifacts import ArtifactService
-        ArtifactService(_database_path(cfg)).record(
+        from ..extraction.file_lists import FileArtifacts
+        (FileArtifacts(cfg) if source.kind == "FILE_CURRENT" else ArtifactService(_database_path(cfg))).record(
             artifact_id=f"artifact_{uuid.uuid4().hex}",
             artifact_type="TEMPLATE1_XLSX", file_path=output, row_count=len(current_skus), selection_id=selection_id,
             language="multi", image_profile="excel_250_white_v1" if with_images else None,

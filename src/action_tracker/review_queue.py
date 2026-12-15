@@ -154,7 +154,7 @@ def _draft(*, issue_type: str, sku: str = "", field: str = "", current_value: st
 
 
 def _master_drafts(master: Path) -> list[dict[str, str]]:
-    if not master.exists():
+    if isinstance(master, Path) and not master.exists():
         return []
     wb = openpyxl.load_workbook(master, read_only=True, data_only=True)
     try:
@@ -315,7 +315,13 @@ def _dictionary_drafts(cfg: dict[str, Any], run_id: str | None) -> list[dict[str
 def build_review_queue(cfg: dict[str, Any], *, run_id: str | None = None) -> dict[str, Any]:
     """汇集当前有效问题；同一稳定问题只保留一个 review_id。"""
     existing = load_queue(cfg)
-    drafts = _master_drafts(Path(cfg["paths"]["master"])) + _dictionary_drafts(cfg, run_id)
+    from .operations.file_pipeline import enabled, read_current
+    from .operations.file_delta import master_source
+    master = Path(cfg["paths"]["master"])
+    if enabled(cfg):
+        folder, _, proof = read_current(cfg)
+        master = master_source(folder, proof)
+    drafts = _master_drafts(master) + _dictionary_drafts(cfg, run_id)
     merged = dict(existing)
     active_ids = {draft["review_id"] for draft in drafts}
     # 字典来源是当前状态的投影；在人工决定后完成字典重建，若该投影已不再
