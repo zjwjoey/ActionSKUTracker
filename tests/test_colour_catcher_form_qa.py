@@ -34,3 +34,11 @@ def test_form_is_not_a_global_alias():
     assert not check(text=SOURCE.replace("limpieza: No", "limpieza: Sí"))
     assert not check(text=SOURCE.replace("Sustancia:", "Material:"))
     assert not check(text=SOURCE.replace("Paño", "Paño Paño"))
+
+
+def test_primed_canvas_panel_not_cleaning_cloth():
+    es = "Tipo de paño / panel provisto de imprimación: Lienzo tensado; Número del artículo: 3217037"
+    zh = "带底涂层的画布／画板类型：绷紧画布；商品编号：3217037"
+    assert check(zh, es, "3217037", "Pintar por números")
+    assert not check(zh.replace("绷紧画布", "清洁布"), es, "3217037", "Pintar por números")
+    assert not check(zh, es.replace("Lienzo tensado", "Paño de limpieza"), "3217037", "Pintar por números")

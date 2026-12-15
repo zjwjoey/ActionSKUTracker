@@ -1959,6 +1959,12 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                     represented = _paired_mdf_material(source_text, target, allow_literal=True)
             if (field_name == "details" and fact_type == "PRODUCT_TYPE"
                     and source_term.casefold() == "paño" and canonical == "清洁布"):
+                if _source_term_only_in_phrases(
+                        source_text, r"\bpaño\b",
+                        r"(?:^|[;；\n])\s*Tipo de paño / panel provisto de imprimación: Lienzo tensado(?=[;；\n]|$)"):
+                    represented = bool(re.search(
+                        r"(?:^|[;；\n])\s*带底涂层的画布／画板类型：绷紧画布(?=[;；\n]|$)", target
+                    )) and "清洁布" not in target and "抹布" not in target
                 form = _colour_catcher_form(source, source_text, target)
                 if form is not None:
                     represented = form
