@@ -42,3 +42,18 @@ def test_primed_canvas_panel_not_cleaning_cloth():
     assert check(zh, es, "3217037", "Pintar por números")
     assert not check(zh.replace("绷紧画布", "清洁布"), es, "3217037", "Pintar por números")
     assert not check(zh, es.replace("Lienzo tensado", "Paño de limpieza"), "3217037", "Pintar por números")
+
+
+def test_3d_eraser_requires_explicit_source_definition():
+    def ready(name="Goma 3D", desc="Figura 3D como goma de borrar", cat="Material escolar", zh="3D橡皮擦"):
+        source = SourceFacts(sku="3219229", name_es=name, desc_es=desc,
+                             cat1_es="Oficina y papelería", cat2_es=cat)
+        return guard_translation(source, {"name": zh}, ("name",),
+                                 semantic_facts=parse_semantic_facts(source))["overall_ready"]
+    assert ready()
+    assert not ready(desc="No es una goma de borrar")
+    assert not ready(desc="")
+    assert not ready(cat="Cintas")
+    assert not ready(name="Goma 3D de goma")
+    assert not ready(zh="3D橡皮筋")
+    assert not ready(zh="3D橡胶")

@@ -127,6 +127,13 @@ def name_eraser_context_span(source: SourceFacts) -> tuple[int, int] | None:
     naming erasers may disambiguate the title; explicit elastic/hair wording
     in that title is not overridden. No quantities or IP are imported.
     """
+    # A 3D figure explicitly sold as an eraser. This identifies the product,
+    # without making a claim about the material used to manufacture it.
+    model = re.fullmatch(r"\s*(goma)\s+3D\s*", source.name_es, re.I)
+    if (model and source.cat1_es.casefold() == "oficina y papelería"
+            and source.cat2_es.casefold() == "material escolar"
+            and re.fullmatch(r"Figura 3D como goma de borrar[.]?", source.desc_es.strip().split("\n")[0], re.I)):
+        return model.span(1)
     match = re.match(r"\s*(gomas)\b", source.name_es, re.I)
     if not match or not source.cat1_es.casefold().startswith("oficina"):
         return None
@@ -197,11 +204,11 @@ def parse_semantic_facts(source: SourceFacts, *, known_brands: set[str] | None =
             # office title means rubber bands. A correct reviewed baseline
             # remains reusable; new unresolved identities require review.
             return
-        if (field == "name_es" and eraser_title_span and source_text.casefold() == "gomas"
+        if (field == "name_es" and eraser_title_span and source_text.casefold() == source.name_es[slice(*eraser_title_span)].casefold()
                 and kind in {"MATERIAL", "PRODUCT_TYPE"} and zh not in {"橡皮擦", "橡皮"}):
             start, end = eraser_title_span
             remaining = source.name_es[:start] + " " + source.name_es[end:]
-            if not re.search(r"\bgomas\b", remaining, re.I):
+            if not re.search(r"\bgomas?\b", remaining, re.I):
                 return
         if source_text.casefold() in {"goma", "gomas"} and kind in {"MATERIAL", "PRODUCT_TYPE"} and zh not in {"橡皮擦", "橡皮"}:
             own = dict(text_fields).get(field, "")
