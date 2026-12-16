@@ -1,3 +1,4 @@
+from pathlib import Path
 from copy import deepcopy
 from types import SimpleNamespace
 import pytest
@@ -133,3 +134,45 @@ def test_base_change_and_duplicate_evidence_are_blocked(tmp_path):
     for kwargs in [dict(items=[item],expected_base_commit_id='wrong'),dict(items=[item,deepcopy(item)],expected_base_commit_id=head)]:
         with pytest.raises(ProductionDatabaseError):
             apply_verified_original_price_absence(path,business_date='2026-10-12',**kwargs)
+
+
+def test_managed_price_then_detail_chain_has_two_distinct_staged_batches(tmp_path):
+    from datetime import date
+    from action_tracker.database.production import apply_detail_corrections
+    from action_tracker.operations.backup_manager import BackupManager
+    from action_tracker.operations.backup_restore import BackupRestoreManager
+    from action_tracker.operations.batch_recovery import BatchRecovery
+    from action_tracker.database.storage_ledger import initialize_storage_ledger
+    from action_tracker.operations.batch_staging import BatchStagingManager
+
+    path, head, item = seed(tmp_path)
+    with connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT INTO product_localizations(official_sku,language,name,updated_at) "
+                   "VALUES ('1001','es','Producto','2026-10-12')")
+        initialize_storage_ledger(db)
+    archive = tmp_path / "archive"
+    staging = BatchStagingManager(archive / "batches")
+    manager = BackupManager(path, archive, reserve_bytes=0)
+    manager.run(date(2026, 12, 8))
+    price = apply_verified_original_price_absence(path, items=[item], expected_base_commit_id=head,
+                                                  business_date="2026-10-12", staging=staging)
+    detail = apply_detail_corrections(path, parent_run_id=price["run_id"], mode="APPLY",
+                                      details_by_sku={"1001": {"spec_es": "20 cm"}}, staging=staging)
+    with connect(path) as db:
+        rows = [tuple(row) for row in db.execute(
+            "SELECT source_type,base_commit_id,commit_id,batch_id FROM storage_commit_ledger ORDER BY commit_sequence"
+        )]
+    assert [r[:3] for r in rows] == [
+        ("VERIFIED_ORIGINAL_PRICE_CLEAR", head, price["commit_id"]),
+        ("DETAIL_CORRECTION", price["commit_id"], detail["commit_id"]),
+    ]
+    assert all(staging.read(row[3]).batch_id == row[3] for row in rows)
+    path.rename(path.with_suffix(".offline"))
+    recovery = BatchRecovery(BackupRestoreManager(manager, tmp_path / "isolated"), staging)
+    report = recovery.restore_and_replay("candidate.sqlite3")
+    assert report["latest_commit_id"] == detail["commit_id"]
+    assert report["applied_batches"] == [row[3] for row in rows]
+    with connect(Path(report["target"])) as db:
+        assert db.execute("SELECT original_price FROM products").fetchone()[0] is None
+        assert db.execute("SELECT spec FROM product_localizations WHERE language='es'").fetchone()[0] == "20 cm"

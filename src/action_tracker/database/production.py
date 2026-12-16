@@ -11,14 +11,17 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .connection import connect
 from .schema import migrate_v2
+from ..operations.batch_staging import BatchStagingManager, commit_staged_transaction, require_managed_staging
+from ..operations.recovery_registry import capture_delegated_registry
 from ..services.hashing import localization_field_source_hashes, localization_source_hash
 from ..services.normalization import normalize_official_text
 
@@ -118,9 +121,25 @@ class ProductionWriter:
     """
 
     def __init__(self, path: Path, *, role: str = "SHADOW", localization_drop_threshold: float = 0.5,
-                 authorized_fact_review_service_actors: Iterable[str] = ()) -> None:
+                 authorized_fact_review_service_actors: Iterable[str] = (),
+                 staging: BatchStagingManager | None = None,
+                 atomic_registry: bool = False, registry_baseline: dict | None = None,
+                 replay_registry_delta: dict | None = None, registry_delta_limit: int = 128 * 1024**2) -> None:
         self.path = Path(path)
         self.role = role
+        self.staging = staging
+        if atomic_registry and (role != "PRIMARY" or staging is None):
+            raise ProductionDatabaseError("ATOMIC_REGISTRY_REQUIRES_MANAGED_PRIMARY")
+        self.atomic_registry = atomic_registry
+        if (registry_baseline is not None or replay_registry_delta is not None) and not atomic_registry:
+            raise ProductionDatabaseError('REGISTRY_DELTA_REQUIRES_ATOMIC_REGISTRY')
+        if registry_baseline is not None and replay_registry_delta is not None:
+            raise ProductionDatabaseError('REGISTRY_DELTA_SOURCE_AMBIGUOUS')
+        if type(registry_delta_limit) is not int or registry_delta_limit < 1:
+            raise ProductionDatabaseError('REGISTRY_DELTA_LIMIT_INVALID')
+        self.registry_baseline = registry_baseline
+        self.replay_registry_delta = replay_registry_delta
+        self.registry_delta_limit = registry_delta_limit
         self.localization_drop_threshold = float(localization_drop_threshold)
         self.fact_review_service_actors = tuple(str(actor).strip() for actor in authorized_fact_review_service_actors)
         if any(not actor.startswith('service:') or '*' in actor for actor in self.fact_review_service_actors):
@@ -164,10 +183,15 @@ class ProductionWriter:
             raise ProductionDatabaseError("DB_COMMIT_RUN_ID_OR_DATE_MISSING")
         now = datetime.now(timezone.utc).isoformat()
         commit_id = f"{bundle.observation_date}_{bundle.run_id}_{bundle.resolved_hash()[:12]}"
+        registry = None
+        if self.atomic_registry:
+            from ..localization.registry.repository import LocalizationRegistry
+            registry = LocalizationRegistry(self.path, role=self.role)
         with connect(self.path) as db:
             self._check_identity(db)
             try:
                 db.execute("BEGIN IMMEDIATE")
+                require_managed_staging(db, self.staging)
                 existing = db.execute("SELECT commit_id FROM commit_batches WHERE run_id=?", (bundle.run_id,)).fetchone()
                 if existing:
                     if existing[0] != commit_id:
@@ -192,18 +216,58 @@ class ProductionWriter:
                 validate_historical_import_commit(db, bundle, authorized_service_actors=self.fact_review_service_actors)
                 self._validate_field_commit_evidence(db, bundle)
                 self._validate_localization_coverage(db, bundle)
+                batch = None
+                if self.staging is not None:
+                    stage_payload = {"bundle": asdict(bundle), "recovery_format": 2}
+                    with tempfile.TemporaryDirectory(prefix='action-registry-delta-') as scratch:
+                        attachments = {}
+                        if self.atomic_registry:
+                            stage_payload = {"bundle": asdict(bundle), "recovery_format": 4}
+                            if self.registry_baseline is None:
+                                from ..operations.registry_state_fingerprint import registry_state_fingerprint
+                                stage_payload['registry_prestate'] = registry_state_fingerprint(db)
+                        if self.registry_baseline is not None:
+                            from ..operations.registry_delta import write_registry_delta
+                            from ..operations.storage_foundation import read_database
+                            delta_path = Path(scratch) / 'registry-delta.jsonl'
+                            with read_database(Path(self.registry_baseline['path']), immutable=True) as base:
+                                base.execute('BEGIN')
+                                delta = write_registry_delta(base, db, delta_path, max_bytes=self.registry_delta_limit)
+                            stage_payload['registry_prestate'] = delta['target']
+                            descriptor = {'sha256': delta['sha256'], 'size_bytes': delta['size_bytes'],
+                                          'changed_rows': delta['changed_rows'],
+                                          'base_backup_id': self.registry_baseline['backup_id'],
+                                          'base_backup_sha256': self.registry_baseline['file_sha256']}
+                            stage_payload.update(recovery_format=5, registry_delta=descriptor)
+                            attachments[delta['sha256']] = delta_path
+                        elif self.replay_registry_delta is not None:
+                            descriptor = self.replay_registry_delta['descriptor']
+                            stage_payload.update(recovery_format=5, registry_delta=descriptor)
+                            attachments[descriptor['sha256']] = Path(self.replay_registry_delta['path'])
+                        batch = self.staging.stage(
+                            batch_id=bundle.run_id, source_type="COMMIT_BUNDLE",
+                            base_commit_id=bundle.base_commit_id or "", payload=stage_payload,
+                            qa_evidence={"qa_state": bundle.qa_state, "run_report": bundle.run_record,
+                                         "collection_metrics": [dict(row) for row in db.execute(
+                                             "SELECT * FROM collection_quality_metrics WHERE run_id=? "
+                                             "ORDER BY metric_name,metric_scope", (bundle.run_id,)
+                                         )] if bundle.requires_collection_integrity else []},
+                            source_manifest={"snapshot": bundle.snapshot_path, "snapshot_hash": bundle.snapshot_hash,
+                                             "bundle_hash": bundle.resolved_hash()}, attachments=attachments,
+                        )
+                    now = batch.created_at_utc
                 self._insert_run(db, bundle, now)
                 self._upsert_products(db, bundle.current_products, commit_id, now)
                 self._upsert_localizations(db, bundle.localization_updates, commit_id, now)
                 if not bundle.run_record.get("dry_run"):
-                    self._record_detail_success(db, bundle.current_products, bundle.run_id)
+                    self._record_detail_success(db, bundle.current_products, bundle.run_id, now=now)
                 self._enqueue_missing_categories(db, bundle.localization_updates, bundle.current_products, now)
                 self._insert_source_fact_versions(db, bundle.source_fact_versions, now)
                 self._insert_observations(db, bundle.observations)
                 self._upsert_lifecycle(db, bundle.lifecycle_updates, now)
                 self._insert_prices(db, bundle.price_events, bundle.run_id)
                 self._insert_events(db, bundle.event_events, bundle.run_id)
-                self._insert_reviews(db, bundle.review_rows, bundle.run_id)
+                self._insert_reviews(db, bundle.review_rows, bundle.run_id, now=now)
                 db.execute(
                     "INSERT INTO run_evidence(run_id,snapshot_path,snapshot_hash,evidence_json) VALUES(?,?,?,?)",
                     (bundle.run_id, bundle.snapshot_path, bundle.snapshot_hash, json.dumps(bundle.run_record, ensure_ascii=False, sort_keys=True, default=str)),
@@ -220,7 +284,14 @@ class ProductionWriter:
                 # projection must never be rebuilt over the newer facts.
                 supersede_older_export_sync(db, commit_id)
                 self._validate_transaction(db, bundle, commit_id)
-                db.commit()
+                if registry is not None:
+                    from ..operations.registry import committed_registry_records
+                    records = committed_registry_records(
+                        {"storage": {"db_path": self.path.resolve()}}, source_run_id=bundle.run_id,
+                        fact_commit_id=commit_id, business_date=bundle.observation_date, transaction=db)
+                    registry.ingest_records(records, source_run_id=bundle.run_id,
+                        observed_at=bundle.observation_date, replay_timestamp=now, transaction=db)
+                commit_staged_transaction(db, batch, commit_id)
             except Exception:
                 db.rollback()
                 raise
@@ -559,14 +630,15 @@ class ProductionWriter:
         )
 
     @staticmethod
-    def _record_detail_success(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], run_id: str) -> None:
+    def _record_detail_success(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], run_id: str, *, now: str | None = None) -> None:
         """Persist only actual successful detail evidence in the fact transaction."""
         for row in rows:
             sku = str(row.get("official_sku") or row.get("sku") or "")
             if row.get("detail_status") in {"PENDING", "ACCESS_INTERRUPTED"}:
-                db.execute("""INSERT INTO product_detail_state(official_sku,detail_status,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)
+                timestamp = datetime.fromisoformat(now).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S') if now else datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+                db.execute("""INSERT INTO product_detail_state(official_sku,detail_status,updated_at) VALUES(?,?,?)
                     ON CONFLICT(official_sku) DO UPDATE SET detail_status=excluded.detail_status,updated_at=excluded.updated_at""",
-                           (sku, row["detail_status"]))
+                           (sku, row["detail_status"], timestamp))
                 continue
             if row.get("detail_fields_source") != "DETAIL_CURRENT_RUN" or row.get("detail_status") != "COMPLETE":
                 continue
@@ -581,6 +653,9 @@ class ProductionWriter:
 
     @staticmethod
     def _upsert_products(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], commit_id: str, now: str) -> None:
+        # Use the staged batch timestamp instead of SQLite wall-clock time.
+        # The latter changes on restore/replay and corrupts exact fingerprints.
+        created_at = datetime.fromisoformat(now).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
         for r in rows:
             sku = str(r.get("official_sku") or r.get("sku") or "").strip()
             if not sku:
@@ -615,8 +690,8 @@ class ProductionWriter:
             db.execute(
                 """INSERT INTO products(canonical_id,official_sku,name_es,name_zh,current_price,original_price,unit_price_raw,raw_badges,
                 action_new_badge,promotion_active,sustainable_badge,status,consecutive_missing,product_url,image_url,first_seen_at,
-                last_seen_at,last_checked_at,source_hash,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                last_seen_at,last_checked_at,source_hash,updated_at,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(official_sku) DO UPDATE SET canonical_id=excluded.canonical_id,name_es=excluded.name_es,name_zh=excluded.name_zh,
                 current_price=excluded.current_price,original_price=excluded.original_price,unit_price_raw=excluded.unit_price_raw,
                 raw_badges=excluded.raw_badges,action_new_badge=excluded.action_new_badge,promotion_active=excluded.promotion_active,
@@ -627,7 +702,7 @@ class ProductionWriter:
                  r.get("raw_badges", r.get("raw_tags")), int(_to_bool(r.get("action_new_badge", r.get("is_new_badge", False)))),
                  int(_to_bool(r.get("promotion_active", r.get("promotion", False)))), int(_to_bool(r.get("sustainable_badge", r.get("sustainable", False)))),
                  r.get("status", "ACTIVE"), int(r.get("consecutive_missing", 0) or 0), r.get("product_url"), r.get("image_url"),
-                 r.get("first_seen_at", r.get("first_seen")), r.get("last_seen_at", r.get("last_seen")), r.get("last_checked_at", now), r.get("source_hash"), now),
+                 r.get("first_seen_at", r.get("first_seen")), r.get("last_seen_at", r.get("last_seen")), r.get("last_checked_at", now), r.get("source_hash"), now, created_at),
             )
 
     @staticmethod
@@ -990,9 +1065,10 @@ class ProductionWriter:
             )
 
     @staticmethod
-    def _insert_reviews(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], run_id: str) -> None:
+    def _insert_reviews(db: sqlite3.Connection, rows: Iterable[dict[str, Any]], run_id: str, *, now: str) -> None:
         # Keep the dedicated V2 review table as the source of truth, while also
         # retaining the legacy sync_queue copy for older operational tooling.
+        timestamp = datetime.fromisoformat(now).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
         for r in rows:
             payload = {**r, "run_id": run_id}
             review_id = str(r.get("review_id") or _event_key(run_id, r, "review"))
@@ -1000,11 +1076,11 @@ class ProductionWriter:
             issue_type = str(r.get("问题类型") or r.get("issue_type") or "DATA_INCONSISTENCY")
             db.execute(
                 """INSERT OR IGNORE INTO reviews(review_id,run_id,entity_id,issue_type,evidence,suggested_action,status,created_at,updated_at)
-                   VALUES(?,?,?,?,?,?, 'PENDING',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+                   VALUES(?,?,?,?,?,?, 'PENDING',?,?)""",
                 (review_id, run_id, entity_id, issue_type,
-                 r.get("证据") or r.get("evidence"), r.get("建议动作") or r.get("suggested_action")),
+                 r.get("证据") or r.get("evidence"), r.get("建议动作") or r.get("suggested_action"), timestamp, timestamp),
             )
-            db.execute("INSERT INTO sync_queue(entity_type,entity_id,action,status) VALUES(?,?,?, 'PENDING')", ("review", review_id, json.dumps(payload, ensure_ascii=False, default=str)))
+            db.execute("INSERT INTO sync_queue(entity_type,entity_id,action,status,created_at) VALUES(?,?,?, 'PENDING',?)", ("review", review_id, json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), timestamp))
 
     @staticmethod
     def _validate_transaction(db: sqlite3.Connection, bundle: CommitBundle, commit_id: str) -> None:
@@ -1097,6 +1173,11 @@ def repair_primary_localization_regression(
     *,
     trusted_snapshot: Path,
     run_id: str,
+    staging: BatchStagingManager | None = None,
+    expected_head: str | None = None,
+    incident_batch_id: str | None = None,
+    operator_reason: str | None = None,
+    recorded_snapshot: Path | None = None,
 ) -> dict[str, Any]:
     """Repair a confirmed PRIMARY localization-loss incident atomically.
 
@@ -1107,6 +1188,11 @@ def repair_primary_localization_regression(
     """
     path = Path(path)
     trusted_snapshot = Path(trusted_snapshot)
+    if recorded_snapshot is not None and staging is None:
+        raise ProductionDatabaseError("MANAGED_INCIDENT_SNAPSHOT_COPY_REQUIRES_STAGING")
+    source_identity = Path(recorded_snapshot) if recorded_snapshot is not None else trusted_snapshot
+    if staging is not None and not (expected_head and incident_batch_id and operator_reason):
+        raise ProductionDatabaseError("MANAGED_INCIDENT_APPROVAL_SCOPE_REQUIRED")
     if not path.exists():
         raise ProductionDatabaseError("DB_MISSING")
     if not trusted_snapshot.exists():
@@ -1119,6 +1205,12 @@ def repair_primary_localization_regression(
     # the snapshot directory before allowing any PRIMARY mutation.
     report_path = trusted_snapshot.parent / "run_report.json"
     qa_path = trusted_snapshot.parent / "qa_report.json"
+    source_files = (trusted_snapshot, report_path, qa_path)
+    receipts = {}
+    if staging is not None:
+        from ..operations.storage_foundation import sha256_file
+
+        receipts = {input_file.name: sha256_file(input_file) for input_file in source_files}
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))
         qa = json.loads(qa_path.read_text(encoding="utf-8"))
@@ -1129,14 +1221,14 @@ def repair_primary_localization_regression(
     try:
         report_snapshot_matches = (
             Path(str(report.get("snapshot") or "")).resolve()
-            == trusted_snapshot.parent.resolve()
+            == source_identity.parent.resolve()
         )
     except (OSError, RuntimeError):
         report_snapshot_matches = False
     report_date_matches = (
-        str(report.get("run_date") or "") == trusted_snapshot.parent.parent.name
+        str(report.get("run_date") or "") == source_identity.parent.parent.name
     )
-    if (str(report.get("run_id") or "") != trusted_snapshot.parent.name
+    if (str(report.get("run_id") or "") != source_identity.parent.name
             or not report_snapshot_matches
             or not report_date_matches
             or str(report.get("commit_status") or "") != "FULL_COMMIT"
@@ -1153,6 +1245,8 @@ def repair_primary_localization_regression(
         }
     if not snapshot_rows:
         raise ProductionDatabaseError("TRUSTED_SNAPSHOT_EMPTY")
+    if staging is not None and any(sha256_file(source_file) != receipts[source_file.name] for source_file in source_files):
+        raise ProductionDatabaseError("MANAGED_INCIDENT_SNAPSHOT_CHANGED")
 
     from ..services.hashing import content_hash, localization_source_hash
 
@@ -1165,6 +1259,7 @@ def repair_primary_localization_regression(
         for language, fields in _LOCALIZATION_RESTORE_FIELDS.items()
         for field in fields
     }
+    repair_commit_id = None
     with connect(path) as db:
         metadata = {row[0]: row[1] for row in db.execute("SELECT key,value FROM schema_metadata")}
         if (metadata.get("schema_family") != "ACTION_SQLITE_DATA"
@@ -1188,6 +1283,24 @@ def repair_primary_localization_regression(
 
         try:
             db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM schema_metadata WHERE key='storage_ledger_baseline'").fetchone() and staging is None:
+                raise ProductionDatabaseError("MANAGED_PRIMARY_REPAIR_REQUIRES_DEDICATED_RECOVERY")
+            require_managed_staging(db, staging)
+            batch = None
+            if staging is not None:
+                head = db.execute("SELECT commit_id FROM commit_batches WHERE status='COMMITTED' "
+                                  "ORDER BY committed_at DESC,commit_id DESC LIMIT 1").fetchone()
+                if head is None or head[0] != expected_head or commit_row[0] != expected_head:
+                    raise ProductionDatabaseError("MANAGED_INCIDENT_HEAD_MISMATCH")
+                batch = staging.stage(
+                    batch_id=incident_batch_id, source_type="LOCALIZATION_REGRESSION_REPAIR",
+                    base_commit_id=expected_head,
+                    payload={"run_id": run_id, "trusted_snapshot": str(source_identity),
+                             "operator_reason": operator_reason, "incident_batch_id": incident_batch_id},
+                    qa_evidence={"state": "PASS", "trusted_run": report, "trusted_qa": qa},
+                    source_manifest={"files": receipts},
+                    attachments={receipts[input_file.name]: input_file for input_file in source_files},
+                )
             for sku in affected:
                 source = snapshot_rows[sku]
                 for language, fields in _LOCALIZATION_RESTORE_FIELDS.items():
@@ -1278,7 +1391,7 @@ def repair_primary_localization_regression(
             )
 
             evidence = json.dumps({
-                "run_id": run_id, "trusted_snapshot": str(trusted_snapshot), "current_sku_count": len(affected),
+                "run_id": run_id, "trusted_snapshot": str(source_identity), "current_sku_count": len(affected),
                 "restored": restored, "restored_by_field": restored_by_field,
                 "content_events_deleted": deleted_events, "content_events_rebuilt": rebuilt_events,
                 "commit_event_count_before": event_count_before, "commit_event_count_after": event_count_after,
@@ -1287,12 +1400,36 @@ def repair_primary_localization_regression(
                 "INSERT INTO migration_source_issues(source_name,issue_type,entity_id,details) VALUES(?,?,?,?)",
                 ("sqlite_primary_recovery", "LOCALIZATION_REGRESSION_REPAIRED", run_id, evidence),
             )
-            db.commit()
+            if batch is None:
+                db.commit()
+            else:
+                approved_at = batch.created_at_utc
+                repair_commit_id = f"{approved_at[:10]}_{incident_batch_id}_{batch.payload_hash[:12]}"
+                db.execute(
+                    "INSERT INTO runs(run_id,run_date,status,qa_state,dry_run,started_at,ended_at,schema_version) "
+                    "VALUES(?,?,'COMMITTED','PASS',0,?,?,'2.0.0')",
+                    (incident_batch_id, approved_at[:10], approved_at, approved_at),
+                )
+                db.execute(
+                    "INSERT INTO run_evidence(run_id,snapshot_path,snapshot_hash,evidence_json) VALUES(?,?,?,?)",
+                    (incident_batch_id, str(source_identity), receipts[trusted_snapshot.name], evidence),
+                )
+                db.execute(
+                    "INSERT INTO commit_batches(commit_id,run_id,base_commit_id,bundle_hash,schema_version,"
+                    "started_at,committed_at,product_count,observation_count,price_event_count,event_count,status) "
+                    "VALUES(?,?,?,?,'2.0.0',?,?,?,0,0,0,'COMMITTED')",
+                    (repair_commit_id, incident_batch_id, expected_head, batch.payload_hash,
+                     approved_at, approved_at, len(affected)),
+                )
+                db.execute("INSERT INTO export_sync(commit_id,status) VALUES(?, 'PENDING')", (repair_commit_id,))
+                supersede_older_export_sync(db, repair_commit_id)
+                commit_staged_transaction(db, batch, repair_commit_id)
         except Exception:
             db.rollback()
             raise
     return {
-        "status": "REPAIRED", "run_id": run_id, "trusted_snapshot": str(trusted_snapshot),
+        "status": "REPAIRED", "run_id": run_id, "trusted_snapshot": str(source_identity),
+        **({"commit_id": repair_commit_id, "base_commit_id": expected_head} if repair_commit_id else {}),
         "current_sku_count": len(affected), "restored": restored, "restored_by_field": restored_by_field,
         "content_events_deleted": deleted_events, "content_events_rebuilt": rebuilt_events,
         "commit_event_count_before": event_count_before, "commit_event_count_after": event_count_after,
@@ -1357,6 +1494,7 @@ def apply_detail_corrections(
     mode: str,
     source_run_date: str | None = None,
     detail_verified_at: Mapping[str, str] | None = None,
+    staging: BatchStagingManager | None = None,
 ) -> dict[str, Any]:
     """Apply validated Detail facts directly to a SQLite PRIMARY database.
 
@@ -1401,6 +1539,7 @@ def apply_detail_corrections(
             raise ProductionDatabaseError("DETAIL_CORRECTION_PARENT_NOT_CURRENT_HEAD")
         try:
             db.execute("BEGIN IMMEDIATE")
+            require_managed_staging(db, staging)
             locked_head = db.execute(
                 "SELECT commit_id FROM commit_batches WHERE status='COMMITTED' ORDER BY committed_at DESC,commit_id DESC LIMIT 1"
             ).fetchone()
@@ -1488,6 +1627,19 @@ def apply_detail_corrections(
             bundle_hash = hashlib.sha256(
                 json.dumps({**payload, "details": details_by_sku}, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
             ).hexdigest()
+            batch = None
+            if staging is not None:
+                batch_id = f"detail-{bundle_hash}"
+                batch = staging.stage(
+                    batch_id=batch_id, source_type="DETAIL_CORRECTION", base_commit_id=baseline_head_id,
+                    payload={"parent_run_id": parent_run_id, "details_by_sku": details_by_sku,
+                             "mode": mode, "source_run_date": source_run_date,
+                             "detail_verified_at": dict(detail_verified_at or {}), "recovery_format": 2},
+                    qa_evidence={"state": "PASS", "affected_fields": payload["affected_fields"]},
+                    source_manifest={"parent_run_id": parent_run_id, "capture_hash": bundle_hash},
+                )
+                correction_run_id = f"detail_{mode.lower()}_{bundle_hash[:24]}"
+                started_at = batch.created_at_utc
             correction_commit_id = f"{event_date}_{correction_run_id}_{bundle_hash[:12]}"
             db.execute(
                 "INSERT INTO runs(run_id,run_date,status,qa_state,dry_run,started_at,ended_at,schema_version) VALUES(?,?,?,?,?,?,?,?)",
@@ -1504,6 +1656,7 @@ def apply_detail_corrections(
             )
             db.execute("INSERT INTO export_sync(commit_id,status) VALUES(?, 'PENDING')", (correction_commit_id,))
             supersede_older_export_sync(db, correction_commit_id)
+            stable_time = datetime.fromisoformat(started_at).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 
             for item in pending:
                 sku = item["sku"]
@@ -1513,26 +1666,26 @@ def apply_detail_corrections(
                 changes = item["changes"]
                 for field, table, old, value in changes:
                     if table == "products":
-                        db.execute(f"UPDATE products SET {_DETAIL_CORRECTION_FIELDS[field][1]}=?,updated_at=CURRENT_TIMESTAMP WHERE official_sku=?", (value, sku))
+                        db.execute(f"UPDATE products SET {_DETAIL_CORRECTION_FIELDS[field][1]}=?,updated_at=? WHERE official_sku=?", (value, stable_time, sku))
                         if field == "name_es":
                             # The product convenience column and the ES
                             # localization are one official fact and must not
                             # diverge after a Detail correction.
-                            db.execute("UPDATE product_localizations SET name=?,updated_at=CURRENT_TIMESTAMP,last_commit_id=?,applied_commit_id=? WHERE official_sku=? AND language='es'", (value, correction_commit_id, correction_commit_id, sku))
+                            db.execute("UPDATE product_localizations SET name=?,updated_at=?,last_commit_id=?,applied_commit_id=? WHERE official_sku=? AND language='es'", (value, stable_time, correction_commit_id, correction_commit_id, sku))
                     else:
-                        db.execute(f"UPDATE product_localizations SET {_DETAIL_CORRECTION_FIELDS[field][1]}=?,updated_at=CURRENT_TIMESTAMP,last_commit_id=?,applied_commit_id=? WHERE official_sku=? AND language='es'", (value, correction_commit_id, correction_commit_id, sku))
+                        db.execute(f"UPDATE product_localizations SET {_DETAIL_CORRECTION_FIELDS[field][1]}=?,updated_at=?,last_commit_id=?,applied_commit_id=? WHERE official_sku=? AND language='es'", (value, stable_time, correction_commit_id, correction_commit_id, sku))
                 fact_hash = localization_source_hash(after)
-                db.execute("UPDATE products SET source_hash=?,updated_at=CURRENT_TIMESTAMP WHERE official_sku=?", (fact_hash, sku))
-                db.execute("UPDATE product_localizations SET source_hash=?,last_commit_id=?,applied_commit_id=?,freshness_status='CURRENT',updated_at=CURRENT_TIMESTAMP WHERE official_sku=? AND language='es'", (fact_hash, correction_commit_id, correction_commit_id, sku))
+                db.execute("UPDATE products SET source_hash=?,updated_at=? WHERE official_sku=?", (fact_hash, stable_time, sku))
+                db.execute("UPDATE product_localizations SET source_hash=?,last_commit_id=?,applied_commit_id=?,freshness_status='CURRENT',updated_at=? WHERE official_sku=? AND language='es'", (fact_hash, correction_commit_id, correction_commit_id, stable_time, sku))
                 text_changed = any(field in {"name_es", "cat1_es", "cat2_es", "spec_es", "desc_es", "details_es"} for field, _table, _old, _value in changes)
                 if text_changed:
                     # Chinese content was not regenerated by this operation;
                     # retain its old provenance and explicitly mark it stale.
-                    db.execute("UPDATE product_localizations SET freshness_status='STALE',updated_at=CURRENT_TIMESTAMP WHERE official_sku=? AND language='zh'", (sku,))
+                    db.execute("UPDATE product_localizations SET freshness_status='STALE',updated_at=? WHERE official_sku=? AND language='zh'", (stable_time, sku))
                 for field, _table, old, value in changes:
                     db.execute(
-                        "INSERT INTO detail_corrections(correction_id,parent_run_id,official_sku,field_name,old_value,new_value,mode,source_hash) VALUES(?,?,?,?,?,?,?,?)",
-                        (uuid.uuid4().hex, parent_run_id, sku, field, None if old is None else str(old), str(value), mode, fact_hash),
+                        "INSERT INTO detail_corrections(correction_id,parent_run_id,official_sku,field_name,old_value,new_value,mode,source_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        ((uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(["action-detail-v2", batch.batch_id, sku, field], ensure_ascii=False)).hex if batch else uuid.uuid4().hex), parent_run_id, sku, field, None if old is None else str(old), str(value), mode, fact_hash, stable_time),
                     )
                 if content_hash(before) != content_hash(after):
                     event = {
@@ -1553,9 +1706,9 @@ def apply_detail_corrections(
                 row = db.execute("SELECT name,cat1,cat2,spec,description,details FROM product_localizations WHERE official_sku=? AND language='es'", (sku,)).fetchone()
                 verified_rows.append({"sku": sku, **dict(zip(("name_es", "cat1_es", "cat2_es", "spec_es", "desc_es", "details_es"), row)),
                                       "detail_fields_source": "DETAIL_CURRENT_RUN", "detail_status": "COMPLETE", "detail_last_success_at": stamp})
-            ProductionWriter._record_detail_success(db, verified_rows, correction_run_id)
+            ProductionWriter._record_detail_success(db, verified_rows, correction_run_id, now=started_at)
             db.execute("UPDATE commit_batches SET event_count=? WHERE commit_id=?", (content_events, correction_commit_id))
-            db.commit()
+            commit_staged_transaction(db, batch, correction_commit_id)
         except Exception:
             db.rollback()
             raise
@@ -1637,6 +1790,8 @@ def apply_approved_localization_patches(
     run_id: str | None = None,
     unit_prices: Mapping[str, Any] | None = None,
     delegated_approval: Mapping[str, Any] | None = None,
+    staging: BatchStagingManager | None = None,
+    delegated_evidence_copies: Mapping[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Apply only approved immutable patches in one SQLite transaction.
 
@@ -1646,6 +1801,8 @@ def apply_approved_localization_patches(
     """
     if not expected_base_commit_id:
         raise ProductionDatabaseError("LOCALIZATION_APPLY_BASE_COMMIT_REQUIRED")
+    if delegated_evidence_copies is not None and (staging is None or delegated_approval is None):
+        raise ProductionDatabaseError("RECOVERY_DELEGATED_EVIDENCE_REQUIRES_MANAGED_APPLY")
     if delegated_approval is not None and unit_prices:
         raise ProductionDatabaseError("DELEGATION_UNIT_PRICES_NOT_ALLOWED")
     path = Path(path); migrate_v2(path, role="PRIMARY")
@@ -1661,6 +1818,7 @@ def apply_approved_localization_patches(
             raise ProductionDatabaseError("LOCALIZATION_CORRECTION_REQUIRES_SQLITE_PRIMARY")
         try:
             db.execute("BEGIN IMMEDIATE")
+            require_managed_staging(db, staging)
             head = db.execute("SELECT commit_id FROM commit_batches WHERE status='COMMITTED' ORDER BY committed_at DESC,commit_id DESC LIMIT 1").fetchone()
             if not head or str(head[0]) != str(expected_base_commit_id):
                 raise ProductionDatabaseError("STALE_LOCALIZATION_APPLY_BUNDLE")
@@ -1669,6 +1827,8 @@ def apply_approved_localization_patches(
             event_time = "occurred_at" if "occurred_at" in event_columns else "created_at"
             event_payload = "event_json" if "event_json" in event_columns else "evidence_json"
             patch_rows = []
+            delegated_revisions = []
+            delegated_attachments = {}
             for patch_id in ids:
                 row = db.execute("SELECT * FROM localization_patches WHERE patch_id=?", (patch_id,)).fetchone()
                 if row is None:
@@ -1701,8 +1861,17 @@ def apply_approved_localization_patches(
                         approval_record = json.loads(approval_probe[0] or "{}") if approval_probe else {}
                         if approval_record.get("delegation_hash") != delegation_digest:
                             raise ProductionDatabaseError("DELEGATION_PATCH_BINDING_MISMATCH")
-                        review = validate_delegated_revision(db, delegated_approval, actor=delegated_actor,
-                                    revision_id=str(approval_record.get("revision_id") or ""))
+                        revision_id = str(approval_record.get("revision_id") or "")
+                        review = validate_delegated_revision(
+                            db, delegated_approval, actor=delegated_actor, revision_id=revision_id,
+                            evidence_copies=delegated_evidence_copies,
+                        )
+                        delegated_revisions.append(revision_id)
+                        review_evidence = delegated_approval["reviews"][revision_id]
+                        digest = review_evidence["evidence_sha256"]
+                        delegated_attachments[digest] = (
+                            (delegated_evidence_copies or {}).get(digest) or Path(review_evidence["evidence_ref"])
+                        )
                         if (review["sku"] != patch["official_sku"] or review["field"] != patch["field_name"]
                                 or review["source_hash"] != source_hash):
                             raise ProductionDatabaseError("DELEGATION_PATCH_SCOPE_MISMATCH")
@@ -1720,8 +1889,34 @@ def apply_approved_localization_patches(
                     raise ProductionDatabaseError(str(exc) + ":" + patch_id) from exc
                 patch_rows.append((patch, validated["approval_evidence"], validated["approval_actor"], validated["approval_at"], source_hash))
             bundle_hash = hashlib.sha256(json.dumps({"base_commit_id": expected_base_commit_id, "patch_ids": ids}, sort_keys=True).encode()).hexdigest()
-            commit_id = f"{datetime.now(timezone.utc).date().isoformat()}_{run_id}_{bundle_hash[:12]}"
-            db.execute("INSERT INTO runs(run_id,run_date,status,qa_state,dry_run,started_at,ended_at,schema_version) VALUES(?,?,?,?,?,?,?,?)", (run_id, str(datetime.now(timezone.utc).date()), "COMMITTED", "PASS", 0, now, now, "2.0.0"))
+            batch = None
+            if staging is not None:
+                delegated_recovery = {}
+                if delegated_revisions:
+                    delegated_recovery = {
+                        "delegated_registry": capture_delegated_registry(db, delegated_revisions),
+                        "delegated_evidence_hashes": sorted(delegated_attachments),
+                    }
+                batch = staging.stage(
+                    batch_id=run_id, source_type="LOCALIZATION_PATCH_APPLY",
+                    base_commit_id=expected_base_commit_id,
+                    payload={"patch_ids": ids, "actor": actor, "run_id": run_id,
+                             "unit_prices": dict(unit_prices or {}), "delegated_approval": delegated_approval},
+                    qa_evidence={"state": "PASS", **delegated_recovery, "approved_patches": [
+                        {"patch": patch, "approval": approval, "actor": approver, "approved_at": approved_at,
+                         "events": [dict(row) for row in db.execute(
+                             "SELECT * FROM localization_patch_events WHERE patch_id=? ORDER BY rowid",
+                             (patch["patch_id"],),
+                         )]}
+                        for patch, approval, approver, approved_at, _ in patch_rows
+                    ]},
+                    source_manifest={"source_hashes": {patch["patch_id"]: source_hash
+                                                      for patch, _, _, _, source_hash in patch_rows}},
+                    attachments=delegated_attachments,
+                )
+                now = batch.created_at_utc
+            commit_id = f"{now[:10]}_{run_id}_{bundle_hash[:12]}"
+            db.execute("INSERT INTO runs(run_id,run_date,status,qa_state,dry_run,started_at,ended_at,schema_version) VALUES(?,?,?,?,?,?,?,?)", (run_id, now[:10], "COMMITTED", "PASS", 0, now, now, "2.0.0"))
             db.execute("INSERT INTO run_evidence(run_id,snapshot_path,snapshot_hash,evidence_json) VALUES(?,?,?,?)", (run_id, None, None, json.dumps({"operation": "LOCALIZATION_PATCH_APPLY", "patch_ids": ids, "base_commit_id": expected_base_commit_id}, sort_keys=True)))
             db.execute("INSERT INTO commit_batches(commit_id,run_id,base_commit_id,bundle_hash,schema_version,started_at,committed_at,product_count,observation_count,price_event_count,event_count,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (commit_id, run_id, expected_base_commit_id, bundle_hash, "2.0.0", now, now, len({r[0]["official_sku"] for r in patch_rows}), 0, 0, len(patch_rows), "COMMITTED"))
             db.execute("INSERT INTO export_sync(commit_id,status) VALUES(?, 'PENDING')", (commit_id,))
@@ -1773,7 +1968,7 @@ def apply_approved_localization_patches(
                     "UPDATE product_localizations SET freshness_status=COALESCE(freshness_status,'CURRENT') WHERE official_sku IN ({}) AND language='zh'".format(",".join("?" for _ in unit_prices)),
                     tuple(str(sku) for sku in unit_prices),
                 )
-            db.commit()
+            commit_staged_transaction(db, batch, commit_id)
         except Exception:
             db.rollback(); raise
     return {"status": "SUCCESS", "commit_id": commit_id, "base_commit_id": expected_base_commit_id,
@@ -1801,11 +1996,16 @@ def mark_export_sync(path: Path, commit_id: str, *, master: Path, known: Path, o
     from .connection import connect
 
     with connect(Path(path)) as db:
-        current = db.execute("SELECT status FROM export_sync WHERE commit_id=?", (commit_id,)).fetchone()
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT * FROM export_sync WHERE commit_id=?", (commit_id,)).fetchone()
         if current is None:
             raise ProductionDatabaseError("EXPORT_SYNC_COMMIT_MISSING")
-        if str(current[0]) == "SUPERSEDED":
+        if str(current["status"]) == "SUPERSEDED":
             raise ProductionDatabaseError("EXPORT_SYNC_COMMIT_SUPERSEDED")
+        if (status == "SUCCESS" and current["status"] == "SUCCESS" and current["error"] is None and
+            all(current[name + "_status"] == "SUCCESS" and current[name + "_sha256"] == hashes[name]
+                for name in files)):
+            return {"commit_id": commit_id, "status": status, "missing": missing, "hashes": hashes}
         db.execute(
             "UPDATE export_sync SET master_status=?,known_status=?,offline_status=?,master_sha256=?,known_sha256=?,offline_sha256=?,last_attempt_at=CURRENT_TIMESTAMP,error=?,status=? WHERE commit_id=?",
             ("SUCCESS" if "master" not in missing else "PENDING",

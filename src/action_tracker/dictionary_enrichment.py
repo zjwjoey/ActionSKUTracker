@@ -205,16 +205,41 @@ def _candidate_review_reasons(rows: Iterable[dict[str, str]]) -> list[dict[str, 
 
 def enrich_dictionary(cfg: dict[str, Any], *, run_id: str) -> dict[str, Any]:
     """基于一个 QA PASS + FULL_COMMIT snapshot 做一次最小字典增量更新。"""
-    snapshot = _snapshot_for_run(cfg, run_id)
+    from .operations.file_pipeline import enabled as file_pipeline_enabled, read_current
+    if file_pipeline_enabled(cfg):
+        try:
+            _, snapshot, commit = read_current(cfg)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise DictionaryEnrichmentError(f"FILE_DICTIONARY_COMMIT_UNVERIFIED:{exc}") from exc
+        if commit["run_id"] != run_id:
+            raise DictionaryEnrichmentError("FILE_DICTIONARY_SOURCE_NOT_CURRENT")
+    else:
+        snapshot = _snapshot_for_run(cfg, run_id)
     report = _validate_formal_snapshot(snapshot, run_id)
-    snapshot_rows = _read_csv(snapshot / "products_normalized.csv")
+    from .lite import store
+    if file_pipeline_enabled(cfg) and store.enabled(cfg):
+        from .operations.file_services import current_source
+        live = current_source(cfg)
+        if live.run_id != run_id:
+            raise DictionaryEnrichmentError("LITE_DICTIONARY_SOURCE_CHANGED")
+        snapshot_rows = live.records
+    else:
+        snapshot_rows = _read_csv(snapshot / "products_normalized.csv")
     records = {_text(row.get("sku")): _record_from_snapshot(row) for row in snapshot_rows if _text(row.get("sku"))}
     if len(records) != len(snapshot_rows):
         raise DictionaryEnrichmentError("SNAPSHOT_DUPLICATE_OR_EMPTY_SKU")
 
     dictionary = Path(cfg["paths"]["dictionary"])
     products = _load_rows(dictionary, "product_dictionary.csv", PRODUCT_DICTIONARY_HEADERS, ("sku",))
-    candidates = select_candidates(records, _read_csv(snapshot / "sku_delta.csv"), products)
+    if file_pipeline_enabled(cfg) and "sku_delta.csv" not in commit["snapshot_files"]:
+        # The initial pilot predates delta sealing. A sealed count of zero
+        # proves an empty NEW set even when loading that candidate.
+        if report.get("new") != 0:
+            raise DictionaryEnrichmentError("FILE_DICTIONARY_NEW_SKUS_NOT_SEALED")
+        delta = ()
+    else:
+        delta = _read_csv(snapshot / "sku_delta.csv")
+    candidates = select_candidates(records, delta, products)
     candidate_skus = sorted(candidates)
     by_sku = {row["sku"]: row for row in products}
     overrides = index_product_overrides(_load_rows(dictionary, "manual_overrides.csv", OVERRIDE_HEADERS, ("scope", "key", "field")))

@@ -304,7 +304,12 @@ def run_daily(
         fact_baseline = baseline
         known = st.load_known_skus(paths["state"])
         offline = st.load_offline_skus(paths["state"])
-        prior_listing = {}
+        from ..operations.file_pipeline import enabled as file_pipeline_enabled
+        if file_pipeline_enabled(cfg):
+            from ..services.listing_evidence import file_committed_listing_baseline
+            prior_listing = file_committed_listing_baseline(cfg)
+        else:
+            prior_listing = {}
     trans = st.load_translation_state(paths["state"])
     log.info("baseline=%d known=%d offline=%d run_id=%s dry_run=%s", len(baseline), len(known), len(offline), run_id, dry_run)
 
@@ -391,8 +396,17 @@ def run_daily(
         presence_mode = "INCOMPLETE"
     presence_blocked = browser_blocked and presence_mode == "INCOMPLETE"
     observation_complete = presence_mode != "INCOMPLETE"
+    # Reconcile obsolete routes before classification. Keep raw sitemap evidence
+    # untouched and use the existing consecutive-absence rules for lifecycle.
+    rejected_routes = {}
+    if (presence_mode == "FULL" and primary_coverage and today_light and not dry_run
+            and (cfg.get("file_pipeline") or {}).get("lite_database") is True):
+        from ..monitor.availability import check_routes
+        urls = updater_mod.sitemap_detail_urls(sitemap.locs)
+        isolated = set(sitemap_skus) - set(today_light) - nuevo_skus - promo_skus
+        rejected_routes = check_routes(browser, {k: urls[k] for k in isolated if k in urls}, access)
     statuses, today_set = run_sku_monitor(
-        sitemap_skus,
+        [k for k in sitemap_skus if k not in rejected_routes],
         today_light,
         baseline,
         known,
@@ -581,6 +595,9 @@ def run_daily(
                              sitemap_only=len(set(sitemap_skus) - set(today_light)),
                              listing_only=len(set(today_light) - set(sitemap_skus)),
                              both_sources=len(set(sitemap_skus) & set(today_light)))
+    if rejected_routes:
+        run_report["excluded_warning_routes"] = rejected_routes
+        run_report["raw_union_count"] = len(set(sitemap_skus) | set(today_light))
     # Evaluate Collection Integrity before snapshot and commit decision. This
     # result is passed through the report and bundle; the writer validates it
     # but does not recalculate it.
@@ -618,7 +635,7 @@ def run_daily(
         "products_normalized": [{"sku": k, **{f: v for f, v in v.items()}} for k, v in today_records.items()],
         "sku_delta": sku_delta_rows,
         "presence_evidence": [{"sku": s.sku, "source_flag": s.source_flag,
-                                 "sitemap_present": s.sitemap_present, "listing_present": s.listing_present,
+                                 "sitemap_present": s.sitemap_present or s.sku in rejected_routes, "listing_present": s.listing_present,
                                  "nuevo_present": s.nuevo_present, "promotion_present": s.promotion_present,
                                  "observation_valid": s.observation_valid} for s in statuses.values()],
         "coverage": primary_coverage,
@@ -970,7 +987,7 @@ def _commit_phase(
         try:
             from dataclasses import replace
             from ..database.integration import regenerate_compatibility_exports
-            from ..operations.registry import committed_registry_records, record_registry_status
+            from ..operations.registry import committed_atomic_registry_status, committed_registry_records, record_registry_status
             from ..localization.registry.repository import LocalizationRegistry
             bundle = build_daily_bundle(
                 run_id=run_id, observation_date=run_date, qa_state=run_log_row['QA状态'],
@@ -989,10 +1006,14 @@ def _commit_phase(
         if bool((cfg.get('localization') or {}).get('registry_enabled', True)):
             registry = None
             try:
-                records = committed_registry_records(cfg, source_run_id=run_id,
-                    fact_commit_id=commit_id, business_date=run_date)
-                registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
-                result = {**registry.ingest_records(records, source_run_id=run_id, observed_at=run_date), 'status': 'SUCCESS'}
+                if (cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay") is True:
+                    result = committed_atomic_registry_status(cfg, source_run_id=run_id,
+                        fact_commit_id=commit_id, business_date=run_date)
+                else:
+                    records = committed_registry_records(cfg, source_run_id=run_id,
+                        fact_commit_id=commit_id, business_date=run_date)
+                    registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
+                    result = {**registry.ingest_records(records, source_run_id=run_id, observed_at=run_date), 'status': 'SUCCESS'}
             except Exception as exc:
                 result = {'status': 'FAILED', 'error': f'{type(exc).__name__}: {exc}'}
             finally:
@@ -1128,12 +1149,16 @@ def _commit_phase(
             registry = None
             try:
                 from ..localization.registry.repository import LocalizationRegistry
-                from ..operations.registry import committed_registry_records
-                records = committed_registry_records(cfg, source_run_id=run_id,
-                    fact_commit_id=diagnostics['commit_id'], business_date=run_date)
-                registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
-                registry_result = registry.ingest_records(records, source_run_id=run_id, observed_at=run_date)
-                diagnostics["translation_registry"] = {**registry_result, "status": "SUCCESS", "production_writes": False}
+                from ..operations.registry import committed_atomic_registry_status, committed_registry_records
+                if (cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay") is True:
+                    diagnostics["translation_registry"] = committed_atomic_registry_status(cfg, source_run_id=run_id,
+                        fact_commit_id=diagnostics["commit_id"], business_date=run_date)
+                else:
+                    records = committed_registry_records(cfg, source_run_id=run_id,
+                        fact_commit_id=diagnostics['commit_id'], business_date=run_date)
+                    registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
+                    registry_result = registry.ingest_records(records, source_run_id=run_id, observed_at=run_date)
+                    diagnostics["translation_registry"] = {**registry_result, "status": "SUCCESS", "production_writes": False}
             except Exception as exc:
                 diagnostics["translation_registry"] = {"status": "FAILED", "error": f"{type(exc).__name__}: {exc}"}
             finally:

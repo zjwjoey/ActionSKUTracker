@@ -23,6 +23,7 @@ STATES = frozenset({'ACTIVE_REQUIRED', 'RECOVERY_REQUIRED', 'ARCHIVE_REQUIRED',
     'CLEANUP_REVIEW_REQUIRED', 'CLEANUP_ELIGIBLE', 'QUARANTINE_APPROVED', 'QUARANTINED',
     'PURGE_APPROVED', 'PURGED', 'UNKNOWN_BLOCKED'})
 ACTIONS = frozenset({'QUARANTINE', 'ROLLBACK', 'PURGE'})
+BATCH_PAYLOAD_CONTRACT = 'ACTION_BATCH_PAYLOAD_CLEANUP_V1'
 
 
 def now():
@@ -242,13 +243,35 @@ def _check_item(item, context, *, active_path=None, restoring=False):
         if Path(marker).exists():
             raise StorageError('ACTIVE_TASK_PRESENT')
     proof = item['certificate']
+    if proof.get('evidence_contract') == BATCH_PAYLOAD_CONTRACT:
+        archive = safe_path(proof['archive_root'])
+        directory = hashlib.sha256(proof['batch_id'].encode()).hexdigest()
+        if original != archive / 'batches' / directory / 'payload.json':
+            raise StorageError('BATCH_CLEANUP_PAYLOAD_PATH_MISMATCH')
+        if not restoring:
+            retention = _bound_document(proof['retention_release'])
+            if (retention.get('contract') != 'ACTION_BATCH_PAYLOAD_RETENTION_RELEASE_V1' or
+                    retention.get('payload_only') is not True or retention.get('business_retention_released') is not True or
+                    retention.get('batch_id') != proof['batch_id'] or
+                    any(retention.get(key) != item[key] for key in ('path', 'file_id', 'sha256')) or
+                    not retention.get('reviewer') or not retention.get('reason') or
+                    _time(retention.get('reviewed_at')) > now() or _time(retention.get('retain_until')) > now()):
+                raise StorageError('BATCH_PAYLOAD_RETENTION_RELEASE_UNPROVEN')
+            validate_references(item['references'], (original, path),
+                                max_age_seconds=context.get('reference_max_age_seconds', 3600))
+        return actual
+    if (original.parent.parent.name == 'batches' and len(original.parent.name) == 64 and
+            all(char in '0123456789abcdef' for char in original.parent.name)):
+        raise StorageError('MANAGED_BATCH_CLEANUP_EVIDENCE_REQUIRED')
     if proof.get('evidence_contract') != 'LEGACY_CLEANUP_EVIDENCE_V1':
         raise StorageError('P21_EVIDENCE_REQUIRED')
     if proof.get('task_evidence', {}).get('resume_allowed') is not False:
         raise StorageError('RESUME_RESPONSIBILITY_NOT_RELEASED')
     if not proof.get('owner_task') or not proof.get('run_id'):
         raise StorageError('TASK_OWNERSHIP_MISSING')
-    if path.suffix.lower() in {'.db', '.sqlite', '.sqlite3'}:
+    with path.open('rb') as stream:
+        is_sqlite = stream.read(16) == b'SQLite format 3\0'
+    if is_sqlite or original.suffix.lower() in {'.db', '.sqlite', '.sqlite3'}:
         current = inspect_database(path, full_integrity=True)
         if (current.get('current_integrity') != 'PASS' or current.get('current_foreign_keys') != 'PASS' or
                 current.get('database_identity') != proof.get('database_identity')):
@@ -288,6 +311,16 @@ def _bound_document(binding):
             sha256_file(binding['path']) != binding['sha256']):
         raise StorageError('CLOSURE_DOCUMENT_CHANGED')
     return read_json(binding['path'])
+
+
+def _batch_coverage(item):
+    from .backup_manager import BackupManager
+    from .batch_staging import BatchCoverageManager, BatchStagingManager
+
+    proof = item['certificate']
+    archive = safe_path(proof['archive_root'])
+    primary = safe_path(proof['primary'])
+    return BatchCoverageManager(BackupManager(primary, archive), BatchStagingManager(archive / 'batches'))
 
 
 def _validate_closure(item):
@@ -354,22 +387,39 @@ def prepare_plan(candidates, references, context, *, observation_seconds=86400):
         seen.add(actual['file_id'])
         if candidate.get('file_id') != actual['file_id']:
             raise StorageError('CERTIFICATE_FILE_ID_CHANGED')
+        asset_id = digest(actual)
         item = {**actual, 'sha256': candidate.get('sha256'), 'certificate': candidate,
-                'references': references, 'asset_id': digest(actual),
-                'quarantine_path': str(root / 'quarantine' / (plan_id + '-' + Path(actual['path']).name))}
-        recovery_proof = candidate.get('alternative_recovery', {}).get('evidence_path')
-        if not recovery_proof:
-            raise StorageError('BOUND_RESTORE_EVIDENCE_REQUIRED')
-        item['recovery_proof'] = {**identity(recovery_proof), 'sha256': sha256_file(recovery_proof)}
-        _check_item(item, context)
+                'references': references, 'asset_id': asset_id,
+                'quarantine_path': str(root / 'quarantine' / (plan_id + '-' + asset_id))}
+        if candidate.get('evidence_contract') == BATCH_PAYLOAD_CONTRACT:
+            with _batch_coverage(item).hold_retained(candidate['batch_id'], expected_payload_sha256=item['sha256']):
+                _check_item(item, context)
+        else:
+            recovery_proof = candidate.get('alternative_recovery', {}).get('evidence_path')
+            if not recovery_proof:
+                raise StorageError('BOUND_RESTORE_EVIDENCE_REQUIRED')
+            item['recovery_proof'] = {**identity(recovery_proof), 'sha256': sha256_file(recovery_proof)}
+            _check_item(item, context)
         if str(root.stat().st_dev) != actual['volume_id']:
             raise StorageError('CROSS_VOLUME_QUARANTINE_UNSUPPORTED_USE_ARCHIVE')
         items.append(item)
     return seal({'contract': 'CLEANUP_ACTION_PLAN_V1', 'plan_id': plan_id,
         'created_at': now().isoformat(), 'action': 'QUARANTINE', 'context': context,
-        'evidence_version': 'LEGACY_CLEANUP_EVIDENCE_V1+CLOSED_REFERENCE_SCOPE_V1',
+        'evidence_version': '+'.join(sorted({item['certificate']['evidence_contract'] for item in items}
+                                           | {'CLOSED_REFERENCE_SCOPE_V1'})),
         'observation_seconds': observation_seconds, 'items': items,
         'logical_bytes': sum(i['size_bytes'] for i in items), 'approval': 'EXTERNAL_REQUIRED'})
+
+
+def batch_payload_candidate(primary, archive, batch_id, retention_release):
+    """Build payload-only input for the same external-approval cleanup executor."""
+    proof = {'evidence_contract': BATCH_PAYLOAD_CONTRACT, 'primary': str(safe_path(primary)),
+             'archive_root': str(safe_path(archive)), 'batch_id': batch_id}
+    coverage = _batch_coverage({'certificate': proof})
+    release = identity(retention_release)
+    proof['retention_release'] = {**release, 'sha256': sha256_file(release['path'])}
+    with coverage.hold_retained(batch_id) as evidence:
+        return {**proof, **identity(evidence['payload_path']), 'sha256': evidence['payload_hash']}
 
 
 def _receipt_path(plan, item, suffix):
@@ -560,7 +610,8 @@ def _execute(plan, approval, *, approval_sha256, enabled=False):
                 'approval': approval, 'asset_id': item['asset_id'], 'action': action,
                 'source': str(path), 'target': str(target) if target else None,
                 'identity': item, 'free_bytes_before': free_before})
-            atomic_new(intent_path, intent)
+            is_managed_batch = item['certificate']['evidence_contract'] == BATCH_PAYLOAD_CONTRACT
+
             def final_check(held_recovery):
                 validate_approval(plan, approval, approval_sha256)
                 for checked in (path, target):
@@ -570,7 +621,11 @@ def _execute(plan, approval, *, approval_sha256, enabled=False):
                             raise StorageError('DATABASE_SIDECAR_OR_ACTIVITY_PRESENT')
                 if any(Path(marker).exists() for marker in context.get('active_task_markers', [])):
                     raise StorageError('ACTIVE_TASK_PRESENT')
-                if action != 'ROLLBACK':
+                if action != 'ROLLBACK' and is_managed_batch:
+                    _bound_document(item['certificate']['retention_release'])
+                    validate_references(item['references'], (original, path),
+                        max_age_seconds=context.get('reference_max_age_seconds', 3600))
+                if action != 'ROLLBACK' and not is_managed_batch:
                     # Hold the independent recovery bytes and proof until mutation completes.
                     # Candidate hashing can take minutes; its earlier recovery check is not enough.
                     alternative = item['certificate']['alternative_recovery']
@@ -595,6 +650,10 @@ def _execute(plan, approval, *, approval_sha256, enabled=False):
                            for suffix in ('-wal', '-shm', '-journal')):
                         raise StorageError('DATABASE_SIDECAR_OR_ACTIVITY_PRESENT')
             with ExitStack() as held_recovery:
+                if action != 'ROLLBACK' and is_managed_batch:
+                    held_recovery.enter_context(_batch_coverage(item).hold_retained(
+                        item['certificate']['batch_id'], expected_payload_sha256=item['sha256']))
+                atomic_new(intent_path, intent)
                 _mutate(path, target, item, final_check=lambda: final_check(held_recovery))
             if path.exists() or target is not None and (identity(target)['file_id'] != item['file_id'] or sha256_file(target) != item['sha256']):
                 raise StorageError('POST_OPERATION_VERIFICATION_FAILED')

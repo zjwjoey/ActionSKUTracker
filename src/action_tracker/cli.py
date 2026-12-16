@@ -49,13 +49,13 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--date", required=True, help="导出业务日期（YYYY-MM-DD）")
     e.add_argument("--run-id", help="可选：指定该日期已正式提交的 run_id")
     e.add_argument("--selection-id", help="可选：仅导出已保存 Selection 的 SKU")
-    e.add_argument("--research-release", action="store_true", help="启用严格 research_release 门禁（仅 SQLite 已 Apply 中文来源）")
+    e.add_argument("--research-release", action="store_true", help="启用严格 research_release 门禁，要求已审批中文与当前西语源一致")
     e.add_argument("--annotation-plan", type=Path, help="使用已授权、精确来源绑定的计划导出带来源待核备注中文版")
     e.add_argument("--tracked-conflicts", action="store_true", help="按持续白名单生成来源待核备注版")
     e.add_argument("--annotate-original-prices", action="store_true", help="研究备注版对等于或低于现价的原价留空并披露原值")
     e.add_argument("--tracking-authorization-ref", help="本次备注版的授权依据")
     e.add_argument("--tracking-authorization-text", help="本次备注版授权内容")
-    x = sub.add_parser("extract", help="统一商品提取（SQLite PRIMARY 只读）")
+    x = sub.add_parser("extract", help="统一商品提取（只读）")
     x.add_argument("--query-json", help="查询 JSON 文件或 JSON 字符串")
     x.add_argument("--keyword")
     x.add_argument("--canonical-id"); x.add_argument("--canonical-id-list", dest="canonical_ids", action="append")
@@ -105,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     ew.add_argument('--sku', help='只查看一个货号的登记项；不会放行整个货号')
     ew.add_argument('--check-current', type=Path, metavar='DATABASE', help='以mode=ro核对CURRENT来源/中文变化，不采集、不翻译、不Apply')
     ims = sub.add_parser("image-sync", help="同步正式 CURRENT 的本地图片资产")
+    ims.add_argument("--sku", action="append", help="仅隔离六表库，指定本次同步的 SKU，可重复")
     ims.add_argument("--date", required=True, help="业务日期（YYYY-MM-DD）")
     ims.add_argument("--run-id", help="可选：指定正式 run")
     sub.add_parser("image-status", help="查看本地图片资产状态")
@@ -229,6 +230,8 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--run-id", required=True)
     la.add_argument("--dry-run", action="store_true")
     la.add_argument("--commit", action="store_true")
+    la.add_argument("--file-approval", type=Path)
+    la.add_argument("--approval-sha256")
     dq = sub.add_parser("data-quality", help="Data Quality & Integrity V1")
     dq_sub = dq.add_subparsers(dest="data_quality_command", required=True)
     dq_sub.add_parser("audit-history", help="只读审计历史正式事实")
@@ -305,6 +308,10 @@ def build_parser() -> argparse.ArgumentParser:
     rr.add_argument("--run-id", required=True)
     rr.add_argument("--commit-id", required=True)
     rr.add_argument("--date", required=True)
+    backup = sub.add_parser("backup", help="本地 SQLite 备份、核验及独立恢复")
+    backup.add_argument("--config", required=True)
+    from .operations.sqlite_backup_cli import add_commands
+    add_commands(backup)
     sf = sub.add_parser("storage-foundation", help="存储一致性、备份基线及只读保留预览")
     sfsub = sf.add_subparsers(dest="storage_action", required=True)
     sa = sfsub.add_parser("audit", help="只读核对当前head与Master/State Hash")
@@ -374,6 +381,17 @@ def main(argv=None) -> int:
             result.update(sku=args.sku, entries=entries)
         print(json.dumps(result,ensure_ascii=True))
         return 0
+    if args.command == "backup":
+        import sqlite3
+        from .operations.sqlite_backup_cli import run_command
+        from .operations.storage_foundation import StorageError
+        try:
+            result = run_command(args)
+        except (StorageError, OSError, ValueError, KeyError, sqlite3.Error) as exc:
+            print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, default=str))
+        return 0
     if args.command == "storage-foundation":
         from .operations.storage_cli import run_storage_command
         from .operations.storage_foundation import StorageError
@@ -384,14 +402,45 @@ def main(argv=None) -> int:
             return 2
         print(json.dumps(result, ensure_ascii=False, default=str))
         return 0 if result.get("status") in {"PASS", "AVAILABLE", "PREVIEW_ONLY"} else 2
-    from .config import ensure_runtime_dirs, load_settings
-    from .log import setup_logging
+    from .config import load_settings
 
     profile_value = getattr(args, "profile", None) or os.environ.get("ACTION_TRACKER_CONFIG_PROFILE")
     profile_paths = [Path(profile_value)] if profile_value else []
     # Keep compatibility with small test/scheduler adapters that expose the
     # historical zero-argument loader when no profile was requested.
     cfg = load_settings(overlay_paths=profile_paths) if profile_paths else load_settings()
+    from .operations.file_pipeline import enabled as file_pipeline_enabled
+    if file_pipeline_enabled(cfg):
+        from .operations.file_services import COMMANDS, audit, check_file_command
+        from .services.runtime import RunLock
+        if args.command not in COMMANDS:
+            print(json.dumps({"error": "COMMAND_NOT_AVAILABLE_WITH_FILE_STORAGE"}), file=sys.stderr)
+            return 2
+        lock = RunLock(cfg["paths"]["state"])
+        try:
+            check_file_command(cfg, args)
+            if args.command in {"collection-quality", "master-quality", "ops"}:
+                result, ok = audit(cfg, args)
+                print(json.dumps(result, ensure_ascii=False, default=str))
+                return 0 if ok else 3
+            if args.command in {"review-queue", "dictionary-enrich", "term-candidates", "localization-enrich",
+                                "image-sync", "dictionary-coverage", "selection", "saved-view"} or (
+                                    args.command == "extract" and args.save_selection):
+                lock.acquire(args.command, command=args.command)
+                check_file_command(cfg, args)
+            return _execute(args, cfg)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        finally:
+            lock.release()
+    return _execute(args, cfg)
+
+
+def _execute(args, cfg):
+    from .config import ensure_runtime_dirs
+    from .log import setup_logging
+    from .operations.file_pipeline import enabled as file_pipeline_enabled
     ensure_runtime_dirs(cfg)
     setup_logging(cfg["paths"]["logs"])
 
@@ -400,7 +449,8 @@ def main(argv=None) -> int:
     if args.command == "daily-run":
         dry_run = True if args.dry_run is None else args.dry_run
         from .database.integration import storage_mode
-        if not dry_run and storage_mode(cfg) == "SQLITE_PRIMARY":
+        from .operations.file_pipeline import enabled as file_pipeline_enabled
+        if file_pipeline_enabled(cfg) or (not dry_run and storage_mode(cfg) == "SQLITE_PRIMARY"):
             print(json.dumps({"error": "FORMAL_RUN_REQUIRES_DATA_UPDATE"}, ensure_ascii=False), file=sys.stderr)
             return 2
         from .orchestrator.daily import run_daily
@@ -502,7 +552,8 @@ def main(argv=None) -> int:
     if args.command == "image-sync":
         from .images.service import sync_formal_current
         try:
-            result = sync_formal_current(cfg, export_date=args.date, run_id=args.run_id)
+            params = {"skus":args.sku} if args.sku else {}
+            result = sync_formal_current(cfg, export_date=args.date, run_id=args.run_id, **params)
         except (ValueError, OSError) as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 2
@@ -655,7 +706,9 @@ def main(argv=None) -> int:
         from .database.repository import ProductionRepository, ProductionRepositoryError
         from .localization.release_gate import audit_research_release, load_allowed_tokens, load_explicit_exceptions
         try:
-            records = ProductionRepository(database_path(cfg)).load_current_export_records()
+            from .operations.file_services import current_source
+            records = (current_source(cfg).records if file_pipeline_enabled(cfg)
+                       else ProductionRepository(database_path(cfg)).load_current_export_records())
             result = audit_research_release(
                 records,
                 expected_skus={str(row.get("sku") or "") for row in records},
@@ -735,7 +788,9 @@ def main(argv=None) -> int:
         from .localization.engine import LocalizationEngine
         from .localization.product_family import context_for_field
         try:
-            records = ProductionRepository(database_path(cfg)).load_current_export_records()
+            from .operations.file_services import current_source
+            records = (current_source(cfg).records if file_pipeline_enabled(cfg)
+                       else ProductionRepository(database_path(cfg)).load_current_export_records())
             registry = ProductFamilyRegistry()
             engine = LocalizationEngine()
             counts = {"family_counts": {}, "canonical_pass": 0, "canonical_fail": 0, "unknown_family": 0, "terminology_conflicts": 0}
@@ -869,6 +924,9 @@ def main(argv=None) -> int:
         except Exception as exc:
             print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), file=sys.stderr); return 2
     if args.command == "translation-worker":
+        if not args.dry_run and (cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay") is True:
+            print(json.dumps({"error": "EXACT_DAILY_REPLAY_REQUIRES_WORKFLOW_V2_TRANSLATION"}), file=sys.stderr)
+            return 2
         from .localization.runtime_builder import build_translation_runtime
         try:
             runtime = build_translation_runtime(cfg, allow_provider=bool(args.provider))
@@ -1068,6 +1126,16 @@ def main(argv=None) -> int:
         print(json.dumps(result, ensure_ascii=False)); return 0
     if args.command in {"localization-apply", "translation-apply"}:
         try:
+            if file_pipeline_enabled(cfg):
+                from .operations.file_localization import apply_file_localization
+                if args.dry_run or not args.commit or not args.file_approval or not args.approval_sha256:
+                    raise ValueError("FILE_LOCALIZATION_REQUIRES_EXPLICIT_APPROVAL_COMMIT")
+                result = apply_file_localization(cfg, run_id=args.run_id, approval_path=args.file_approval,
+                                                 approval_sha256=args.approval_sha256)
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
+            if getattr(args, "file_approval", None) or getattr(args, "approval_sha256", None):
+                raise ValueError("FILE_LOCALIZATION_REQUIRES_FILE_STORAGE")
             if getattr(args, "from_registry", False):
                 if not args.base_commit_id:
                     raise ValueError("REGISTRY_APPLY_BASE_COMMIT_REQUIRED")
@@ -1084,8 +1152,18 @@ def main(argv=None) -> int:
                     enabled = bool((cfg.get("knowledge") or {}).get("production_apply_enabled")) and bool((cfg.get("localization") or {}).get("production_apply_enabled"))
                     if not enabled:
                         raise PermissionError("LOCALIZATION_PRODUCTION_APPLY_DISABLED")
+                    from .operations.batch_staging import managed_recovery_receipt, staging_from_config
+                    managed_recovery_receipt(cfg, db_path)
+                    staging = staging_from_config(cfg, db_path)
                     staged = store.stage_approved_registry_patches(expected_base_commit_id=args.base_commit_id, actor=args.actor)
-                    applied = apply_approved_localization_patches(db_path, patch_ids=staged["patch_ids"], expected_base_commit_id=args.base_commit_id, actor="service:translation-apply", run_id=args.run_id or "translation_registry_apply") if staged["patch_ids"] else {"status": "NOOP", "applied_fields": 0}
+                    fallback_run = "translation_registry_apply"
+                    if staging is not None:
+                        fallback_run += f"_{args.base_commit_id}"
+                    applied = apply_approved_localization_patches(
+                        db_path, patch_ids=staged["patch_ids"], expected_base_commit_id=args.base_commit_id,
+                        actor="service:translation-apply", run_id=args.run_id or fallback_run,
+                        staging=staging,
+                    ) if staged["patch_ids"] else {"status": "NOOP", "applied_fields": 0}
                     result = {"staged": staged, "applied": applied, "production_writes": True}
             else:
                 if not args.run_id:
@@ -1194,7 +1272,21 @@ def main(argv=None) -> int:
         if args.has_image: payload["has_image"] = True
         if args.image_ready_for_export: payload["image_ready_for_export"] = True
         if args.desc: payload["descending"] = True
-        result = ExtractionService(database_path(cfg)).execute(ExtractionQuery.from_dict(payload))
+        query = ExtractionQuery.from_dict(payload)
+        if file_pipeline_enabled(cfg):
+            from .extraction.file_current import extract_file_current
+            try:
+                if args.save_selection:
+                    from .extraction.file_lists import FileLists
+                    saved = FileLists(cfg, "selection").create(args.save_selection, query.normalized())
+                    print(_json.dumps({"selection": saved}, ensure_ascii=False))
+                    return 0
+                result = extract_file_current(cfg, query)
+            except (ValueError, OSError) as exc:
+                print(_json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+                return 2
+        else:
+            result = ExtractionService(database_path(cfg)).execute(query)
         if args.save_selection:
             saved = SelectionService(database_path(cfg)).create(args.save_selection, result.query)
             output = {"selection": saved}
@@ -1204,14 +1296,20 @@ def main(argv=None) -> int:
         from .database.integration import database_path
         from .extraction import SavedViewService
         import json as _json
-        svc = SavedViewService(database_path(cfg))
+        from .extraction.file_lists import FileLists
+        svc = FileLists(cfg, "view") if file_pipeline_enabled(cfg) else SavedViewService(database_path(cfg))
         if args.saved_view_command == "list": print(_json.dumps(svc.list(), ensure_ascii=False)); return 0
         if args.saved_view_command == "run":
             view = svc.get(args.view_id)
             if not view:
                 print(_json.dumps({"error": "VIEW_NOT_FOUND"}, ensure_ascii=False), file=sys.stderr); return 2
             from .extraction import ExtractionService
-            result = ExtractionService(database_path(cfg)).execute(view["query"])
+            if file_pipeline_enabled(cfg):
+                from .extraction.contracts import ExtractionQuery
+                from .extraction.file_current import extract_file_current
+                result = extract_file_current(cfg, ExtractionQuery.from_dict(view["query"]))
+            else:
+                result = ExtractionService(database_path(cfg)).execute(view["query"])
             print(_json.dumps(result.as_dict() if args.json else {"view_id": args.view_id, "query_hash": result.query_hash, "matched_count": result.matched_count, "returned": len(result.items)}, ensure_ascii=False, default=str)); return 0
         if args.saved_view_command == "delete":
             svc.delete(args.view_id); print(_json.dumps({"status": "DELETED", "view_id": args.view_id}, ensure_ascii=False)); return 0
@@ -1228,7 +1326,12 @@ def main(argv=None) -> int:
         from .database.integration import database_path
         from .extraction import SelectionService
         import json as _json
-        svc = SelectionService(database_path(cfg))
+        from .extraction.file_lists import FileArtifacts, FileLists
+        svc = FileLists(cfg, "selection") if file_pipeline_enabled(cfg) else SelectionService(database_path(cfg))
+        if file_pipeline_enabled(cfg) and args.selection_command in {"csv", "zip"}:
+            result = FileArtifacts(cfg).export(args.selection_id, args.selection_command, args.output)
+            print(_json.dumps(result, ensure_ascii=False))
+            return 0
         if args.selection_command == "list": print(_json.dumps(svc.list(), ensure_ascii=False)); return 0
         if args.selection_command == "get": print(_json.dumps(svc.get(args.selection_id), ensure_ascii=False)); return 0
         if args.selection_command == "zip":
@@ -1244,15 +1347,31 @@ def main(argv=None) -> int:
         from .database.integration import database_path
         from .localization.registry.repository import LocalizationRegistry
         from .workflow_v2.review_approval import apply_owner_decisions_csv
+        from .operations.storage_foundation import StorageError
         try:
+            policy = cfg.get('sqlite_backup_v1') or {}
+            exact_replay = policy.get('exact_daily_replay', False)
+            if type(exact_replay) is not bool:
+                raise ValueError('EXACT_DAILY_REPLAY_POLICY_INVALID')
+            manager = None
+            if exact_replay:
+                from .operations.batch_staging import staging_from_config
+                from .operations.backup_manager import BackupManager
+                staging = staging_from_config(cfg, database_path(cfg))
+                if staging is None:
+                    raise ValueError('EXACT_DAILY_REPLAY_REQUIRES_MANAGED_REGISTRY')
+                manager = BackupManager(database_path(cfg), staging.root.parent,
+                    keep=policy.get('keep_latest', 1), max_seconds=policy.get('max_copy_seconds', 900),
+                    reserve_bytes=policy.get('reserve_bytes', 64 * 1024**2))
             registry = LocalizationRegistry(database_path(cfg), role="PRIMARY")
             result = apply_owner_decisions_csv(
                 registry, Path(args.review_csv), Path(args.owner_decisions_csv),
-                actor=args.actor, report_path=Path(args.report),
+                actor=args.actor, report_path=Path(args.report), approval_manager=manager,
             )
-        except ValueError as exc:
+        except (ValueError, StorageError) as exc:
             print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr); return 20
-        print(json.dumps(result, ensure_ascii=False)); return 0
+        print(json.dumps(result, ensure_ascii=False))
+        return 21 if (result.get('recovery_task') or {}).get('status') == 'COMMITTED_RECEIPT_PENDING' else 0
     if args.command == "data-update-v2":
         from .config import validate_phase1_profile
         from .workflow_v2.runner import run_workflow_v2
@@ -1351,13 +1470,31 @@ def _status(cfg) -> int:
     from .database.production import database_status, validate_production_database
     from .excel.reader import load_current
 
+    from .operations.file_pipeline import enabled as file_pipeline_enabled, read_current
     master = cfg["paths"]["master"]
-    cur = load_current(master) if master.exists() else {}
-    known = st.load_known_skus(cfg["paths"]["state"])
-    offline = st.load_offline_skus(cfg["paths"]["state"])
+    state_dir = cfg["paths"]["state"]
+    if file_pipeline_enabled(cfg):
+        try:
+            generation, _, proof = read_current(cfg)
+        except FileNotFoundError:
+            print("FILE_PIPELINE_NO_PUBLISHED_GENERATION", file=sys.stderr)
+            return 2
+        from .operations.file_delta import base_dir, master_source
+        state_dir = base_dir(generation, proof) / "state"
+        master = generation / "commit.json"
+        from .lite import store
+        if store.enabled(cfg):
+            cur = {r["sku"]:r for r in store.records(cfg,generation,proof)}
+            print("Isolated six-table SQLite", store.database(cfg))
+        else:
+            cur = load_current(master_source(generation, proof))
+    else:
+        cur = load_current(master) if master.exists() else {}
+    known = st.load_known_skus(state_dir)
+    offline = st.load_offline_skus(state_dir)
     mode = storage_mode(cfg)
     print("项目根: ", cfg["project_root"])
-    print("Storage Mode: ", mode)
+    print("Storage Mode: ", "LITE_SQLITE" if file_pipeline_enabled(cfg) and store.enabled(cfg) else mode)
     if mode == "SQLITE_PRIMARY":
         db_path = database_path(cfg)
         status = database_status(db_path)
@@ -1381,7 +1518,7 @@ def _status(cfg) -> int:
         print("Known Current Count: ", sum(1 for item in known.values() if str(item.get("last_status") or item.get("current_status") or "").upper() in {"ACTIVE", "CURRENT"}))
         print("Offline Projection Count: ", len(offline))
     else:
-        print("Master: ", master, "存在" if master.exists() else "缺失")
+        print("提交清单: " if file_pipeline_enabled(cfg) else "Master: ", master, "存在" if master.exists() else "缺失")
         print("CURRENT SKU: ", len(cur))
         print("known_skus: ", len(known))
         print("offline_skus: ", len(offline))

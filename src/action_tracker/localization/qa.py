@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import json
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
@@ -68,9 +69,16 @@ _CHINESE_CAPACITY_QA_RE = re.compile(
 
 
 def _capacity_scan_view(value: str) -> str:
-    return _CHINESE_CAPACITY_QA_RE.sub(
+    text = _CHINESE_CAPACITY_QA_RE.sub(
         lambda match: match[1] + _CHINESE_CAPACITY_QA_UNITS[match[2]], value
     )
+    # Numeric display equivalence only inside explicit measured tokens.
+    # Spanish dot grouping in battery capacity is not a decimal or model ID.
+    text = re.sub(r"(?<![A-Za-z0-9.,])(\d{1,3})\.(\d{3})(?=\s*mAh\b)",
+                  lambda m: m[1] + m[2], text, flags=re.I)
+    # A one/two-place Spanish voltage decimal has the same measured value.
+    return re.sub(r"(?<![A-Za-z0-9.,])(\d+),(\d{1,2})(?=\s*V\b)",
+                  lambda m: m[1] + "." + m[2], text, flags=re.I)
 
 # Deterministic semantic facts use one canonical target, while natural
 # Chinese allows a small set of equivalent renderings.  These aliases are
@@ -257,7 +265,7 @@ def _source_bound_display_tokens(source_text: str, target: str) -> set[str]:
                 allowed.add("www")
     # Multiword commercial spans must occur complete in this same field.
     # Interior prose words (of/the/mini) are not general residual exceptions.
-    for phrase in ("Snacks of the World", "Stretcherz Stretch Squad mini", "Play-Doh Create & Celebrate", "Max & More", "Dr. Candy Lolli Popperz", "Full HD", "Epson EcoTank"):
+    for phrase in ("Snacks of the World", "Stretcherz Stretch Squad mini", "Play-Doh Create & Celebrate", "Max & More", "Dr. Candy Lolli Popperz", "Dr. Candy", "Full HD", "Epson EcoTank"):
         pattern = rf"(?<![A-Za-z0-9]){re.escape(phrase)}(?![A-Za-z0-9])"
         if re.search(pattern, source, re.I) and re.search(pattern, rendered, re.I):
             allowed.update(re.findall(r"[A-Za-z]+", phrase))
@@ -401,7 +409,90 @@ def _is_allowed_translated_strict_token(source_text: str, token: str, target: st
     )
 
 
+def _paired_mdf_material(source_text: str, target: str, *, allow_literal: bool = False) -> bool:
+    """Recognize the material's full Chinese name only in its aligned value."""
+    source_parts = parse_structured_details(source_text)
+    target_parts = parse_structured_details(target)
+    if not source_parts or len(source_parts) != len(target_parts):
+        return False
+    accounted = 0
+    for left, right in zip(source_parts, target_parts):
+        left_values = [value.strip().casefold() for value in left.value.split(",")]
+        mdf_positions = [index for index, value in enumerate(left_values) if value == "madera mdf"]
+        if not mdf_positions:
+            continue
+        if left.key.casefold() != "material" or right.key != "材质":
+            return False
+        right_values = [value.strip() for value in re.split(r"[,，、]", right.value)]
+        if len(right_values) != len(left_values):
+            return False
+        pattern = r"中密度纤维板(?:\s*[（(]MDF[）)])?" if allow_literal else "中密度纤维板"
+        if not all(re.fullmatch(pattern, right_values[index], re.I) for index in mdf_positions):
+            return False
+        accounted += len(mdf_positions)
+    return accounted > 0 and accounted == _casefold_token_count(source_text, "MDF")
+
+
+def _paired_facial_cloth_format(source_text: str, target: str) -> bool:
+    """Match each facial cloth value to its corresponding typed property."""
+    source_parts = parse_structured_details(source_text)
+    target_parts = parse_structured_details(target)
+    if not source_parts or len(source_parts) != len(target_parts):
+        return False
+    if not any(part.key.casefold() == "apto para tipo de parte del cuerpo"
+               and part.value.casefold() == "rostro" for part in source_parts):
+        return False
+    fields = {"sustancia": {"产品形态", "形态"}, "tipo de dispensador": {"分配器类型"}}
+    matched = 0
+    for left, right in zip(source_parts, target_parts):
+        if left.value.casefold() != "paño":
+            continue
+        if right.key not in fields.get(left.key.casefold(), set()) or right.value not in {"布片", "巾片", "布巾"}:
+            return False
+        matched += 1
+    return matched > 0 and matched == len(re.findall(r"\bpaño\b", source_text, re.I))
+
+
+def _colour_catcher_form(source: SourceFacts, text: str, target: str) -> bool | None:
+    """On this laundry card Paño identifies the sheet form. Keep the negative cleaning claim."""
+    if source.sku != "3225908" or source.name_es != "Toallitas antitransferencia K2r Colour Catcher":
+        return None
+    pairs = parse_structured_details(text)
+    expected = {
+        "Apto para tipo de aparato": ("Lavadora", "适用机型", "洗衣机"),
+        "Función de limpieza": ("No", "清洁功能", "否"),
+        "Sustancia": ("Paño", "形态", "布片"),
+        "Tipo de cuidado del color – Colada": ("PREVENCIÓN DE LA PÉRDIDA DE COLOR", "颜色护理类型—洗涤", "防止掉色"),
+        "Uso previsto": ("Lavadora", "预定用途", "洗衣机"),
+        "Número del artículo": ("3225908", "商品编号", "3225908"),
+    }
+    if len(re.findall(r"\bpaño\b", text, re.I)) != 1:
+        return None
+    for key, (value, _, _) in expected.items():
+        if [p.value for p in pairs if p.key == key] != [value]:
+            return None
+    translated = parse_structured_details(target)
+    if len(translated) != len(pairs) or re.search("清洁布|抹布|擦布|湿布", target):
+        return False
+    return all((right.key, right.value) == expected[left.key][1:]
+               for left, right in zip(pairs, translated) if left.key in expected)
+
+
+def _din_standard_scan_view(text: str) -> str:
+    """Keep all digits exact, allowing the separator in DIN 13164."""
+    return re.sub(r"(?<![A-Za-z0-9_/-])DIN[ \t]+(?=13164(?![A-Za-z0-9_/-]))", "DIN", text)
+
+
 def _is_allowed_translated_tech_token(source_text: str, source_token: str, target: str) -> bool:
+    if str(source_token or '').casefold() == 'mano':
+        # MANO is an ordinary word only inside this typed handheld-microphone
+        # attribute. A second MANO model/code occurrence remains protected.
+        phrase = (r'(?:^|[;；\n])\s*Tipo de fijación para el micrófono\s*[:：]\s*'
+                  r'MICRÓFONO DE MANO\s*(?=[;；\n]|$)')
+        remaining = re.sub(phrase, ' ', source_text, flags=re.I)
+        affirmative = re.sub(r'(?:并非|不是|没有|无|非|不)\s*手持麦克风', '', target)
+        return (remaining != source_text and '手持麦克风' in affirmative
+                and _casefold_token_count(target, 'MANO') >= _casefold_token_count(remaining, 'MANO'))
     if str(source_token or '').casefold() == '3d':
         standalone = r'(?<![A-Za-z0-9_-])3D(?![A-Za-z0-9_-])'
         if (not re.search(standalone, source_text, re.I) or
@@ -476,12 +567,50 @@ def _is_omittable_display_brand_tech(source_text: str, source_token: str, target
                 or not _fact_applies_to_field(fact, field_name)
                 or not span or not _has_casefold_token(span, source_token)):
             continue
-        # Consume one reviewed commercial span, not every occurrence of its
-        # acronym. A separate model/code with the same spelling stays protected.
-        remaining = re.sub(r'(?<![\w])' + re.escape(span) + r'(?![\w])',
-                           ' ', remaining, count=1, flags=re.I)
+        if str(getattr(fact, 'coverage_reason', '')).startswith('COMMERCIAL_PRODUCT_LINE:'):
+            # Commercial-line review is a current-field proof, not a new
+            # global dictionary brand. Keep its strict primary-scanner checks
+            # in this fallback too; existing dictionary contracts are unchanged.
+            remaining = _reviewed_name_brand_scan_source(
+                SourceFacts.from_record({'name_es': source_text}), remaining, (fact, *(
+                    other for other in semantic_facts if getattr(other, 'semantic_type', '') == 'MODEL')))
+        else:
+            remaining = re.sub(r'(?<![\w])' + re.escape(span) + r'(?![\w])',
+                               ' ', remaining, count=1, flags=re.I)
     return (remaining != source_text and
             _casefold_token_count(target, source_token) == _casefold_token_count(remaining, source_token))
+
+
+def _reviewed_name_brand_scan_source(source: SourceFacts, text: str, facts: tuple[Any, ...]) -> str:
+    """Resolve a reviewed brand's model-like spelling, never an actual model.
+
+    Only exact own-title, current-hash BRAND evidence is consumed, once.
+    Technical facts, compound codes and independent occurrences stay visible.
+    """
+    from ..services.hashing import localization_field_source_hash
+    expected = localization_field_source_hash(source.as_record(), 'name')
+    remaining = text
+    used = set()
+    for fact in facts:
+        span = str(getattr(fact, 'source_text', '') or '')
+        if (getattr(fact, 'semantic_type', '') != 'BRAND'
+                or getattr(fact, 'source_field', '') != 'name_es'
+                or getattr(fact, 'fact_source_hash', '') != expected
+                or getattr(fact, 'coverage_status', '') != 'VERIFIED'
+                or not getattr(fact, 'evidence', '') or not span
+                or span.casefold() in used
+                or span.upper() in {'USB', 'USB-C', 'USB-A', 'HDMI', 'LED', 'AA', 'AAA', 'MDF', 'FSC', 'A4', 'A3', 'XL', 'XXL'}):
+            continue
+        if any(getattr(other, 'semantic_type', '') == 'MODEL'
+               and getattr(other, 'source_field', '') == 'name_es'
+               and (span.casefold() in str(getattr(other, 'source_text', '')).casefold()
+                    or _has_casefold_token(span, str(getattr(other, 'source_text', '') or '')))
+               for other in facts):
+            continue
+        remaining = re.sub(r'(?<![\w/-])' + re.escape(span) + r'(?![\w/-])',
+                           ' ', remaining, count=1, flags=re.I)
+        used.add(span.casefold())
+    return remaining
 
 
 def approved_name_review_facts(record: Mapping[str, Any]) -> tuple[SemanticFact, ...]:
@@ -501,8 +630,28 @@ def approved_name_review_facts(record: Mapping[str, Any]) -> tuple[SemanticFact,
                 return facts
         return ()
     proof = proofs
-    meta = (record.get('zh_field_provenance') or {}).get('name') or {}
     if not isinstance(proof, dict):
+        return ()
+    provenance = record.get('zh_field_provenance')
+    if isinstance(provenance, str):
+        # SQLite source rows retain the serialized JSON column. Decode only
+        # its object representation; malformed or ambiguous evidence grants
+        # no reviewed semantic facts and never changes approval requirements.
+        def unique_object(pairs):
+            value = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ValueError('DUPLICATE_PROVENANCE_KEY')
+                value[key] = item
+            return value
+        try:
+            provenance = json.loads(provenance, object_pairs_hook=unique_object)
+        except (ValueError, TypeError):
+            return ()
+    if not isinstance(provenance, dict):
+        return ()
+    meta = provenance.get('name')
+    if not isinstance(meta, dict):
         return ()
     review = proof.get('review')
     if not isinstance(review, dict):
@@ -564,6 +713,11 @@ def _is_ordinary_spanish_uppercase_token(source_text: str, source_token: str) ->
     token = str(source_token or "").strip()
     source = str(source_text or "")
     upper = token.upper()
+    if upper == "MANO":
+        # This spelling can also be a model. Only the complete typed
+        # microphone attribute in _is_allowed_translated_tech_token resolves
+        # its ordinary sense; vowel shape alone cannot waive a model.
+        return False
     # ``_TOKEN_RE`` is ASCII-oriented and splits accented words into a
     # prefix/suffix pair: ``COLCHÓN`` -> ``COLCH`` and ``ÓN``.  Detect the
     # prefix before applying the acronym-shape heuristic; short fragments
@@ -707,9 +861,21 @@ def _is_source_bound_laundry_liquid(source: SourceFacts, source_text: str, field
     if re.search(r"\b(?:para|de|del)\s+(?:(?:el|un|tu|su)\s+)?detergentes?\b", source_text, re.I):
         return False
     texts = "\n".join((source.name_es, source.spec_es, source.desc_es, source.details_es))
-    if (not re.search(liquid, texts, re.I)
+    # Bare detergent titles can use affirmative structured washer/laundry
+    # attributes plus a content volume as noun disambiguation. No number or
+    # unit is relocated, and other fields still need their own liquid phrase.
+    pairs = parse_structured_details(source.details_es)
+    structured_liquid_laundry = (bare_title
+        and any(p.key.strip().casefold() == 'apto para tipo de aparato'
+                and p.value.strip().casefold() == 'lavadora' for p in pairs)
+        and any(p.key.strip().casefold() == 'apto para tipo de colada a color'
+                and p.value.strip().casefold() in {'colada a color', 'colada blanca'} for p in pairs)
+        and any(p.key.strip().casefold() == 'contenido'
+                and re.fullmatch(r'[1-9]\d*(?:[.,]\d+)?\s*(?:ml|litros?|l)', p.value.strip(), re.I)
+                for p in pairs))
+    if ((not re.search(liquid, texts, re.I) and not structured_liquid_laundry)
             or re.search(r"\b(?:lavavajillas|vajillas?|platos?|inodoros?|suelos?|alfombras?|moquetas?)\b", texts, re.I)
-            or re.search(r"\bdetergentes?\s+(?:en\s+(?:polvo|c[aá]psulas|gel)|s[oó]lidos?)\b", texts, re.I)
+            or re.search(r"\b(?:polvo|c[aá]psulas?|gel|s[oó]lidos?)\b", texts, re.I)
             or re.search(r"\b(?:no|sin)\b[^.;\n；!?]{0,50}\bdetergentes?\b", texts, re.I)
             or re.search(r"\bno\b[^.;\n；!?]{0,50}\b(?:ropa|colada|lavadora)\b", texts, re.I)):
         return False
@@ -744,12 +910,68 @@ def _semantic_aliases(source_term: str, source_text: str, canonical: str) -> tup
     # These QA aliases neither generate translations nor relax other uses
     # of rubber, cloth, detergent or lamp products.
     term = source_term.casefold()
+    if term == "paño" and _source_term_only_in_phrases(
+            source_text, r"\bpaño\b",
+            r"(?:^|[;；\n])\s*incluye\s+paño\s+de\s+respiraci[oó]n\s*[:：]\s*(?:s[ií]|no)\s*(?=[;；\n]|$)"):
+        # A complete first-aid inclusion attribute names a breathing cloth,
+        # not a cleaning-cloth product. Separate cloth uses stay protected;
+        # structured yes/no validation still checks the inclusion value.
+        return ("呼吸面巾", "人工呼吸面巾", "人工呼吸防护面巾")
+    if term == "madera" and _source_term_only_in_phrases(
+            source_text, r"\bmadera\b",
+            r"(?:^|[;；\n])\s*olor\s*[:：]?\s*(?![^;；\n]*\b(?:sin|no)\b)[^;；\n]*\bmadera\b[^;；\n]*(?=[;；\n]|$)"):
+        # Olor qualifies this field's wood occurrence as a scent. It grants
+        # no permission to drop an independent actual wood-material fact.
+        return tuple(dict.fromkeys((canonical, *_SEMANTIC_TARGET_ALIASES.get(term, ()),
+                                    "木香", "木质香", "木质香调")))
+    if term == "iluminación":
+        if _source_term_only_in_phrases(
+                source_text, r"\biluminación\b", r"\biluminación\s+LED\s+con\s+efecto\s+infinito\b"):
+            return (canonical, "LED无限灯光效果", "LED 无限灯光效果", "LED灯光", "LED 灯光",
+                    "LED照明", "LED 照明", "LED灯效", "LED 灯效", "LED灯", "LED 灯")
+        if _source_term_only_in_phrases(source_text, r"\biluminación\b", r"\biluminación\s+led\b"):
+            qualified = (canonical, "LED灯光", "LED 灯光", "LED照明", "LED 照明",
+                         "LED灯效", "LED 灯效", "LED灯", "LED 灯")
+            if re.search(r'\btablero\s+de\s+dibujo\b', source_text, re.I):
+                qualified += ("LED亮度", "LED 亮度")
+            return qualified
+        if _source_term_only_in_phrases(
+                source_text, r"\biluminación\b", r"\bcon\s+iluminación\b(?=\s*(?:$|[;；,.!]))"):
+            return ("带灯", "带灯光", "带照明", "灯饰", "照明灯")
+    if term == "paño" and _source_term_only_in_phrases(
+            source_text, r"\bpaño\b",
+            r"(?:^|[;；\n])\s*tipo\s+de\s+paño\s*/\s*pañuelo\s+de\s+mano\s*[:：]"):
+        # This complete attribute is a tissue/handkerchief type label, not
+        # a cleaning-cloth claim. Require this field's own paper material;
+        # a title, another field, or a separate paño occurrence cannot waive
+        # ordinary cloth preservation. Never generate or alter target text.
+        pairs = parse_structured_details(source_text)
+        materials = [p.value.strip().casefold() for p in pairs
+                     if p.key.strip().casefold() == "material"]
+        tissue_types = [p.value.strip() for p in pairs
+                        if re.fullmatch(r"tipo\s+de\s+paño\s*/\s*pañuelo\s+de\s+mano",
+                                        p.key.strip(), re.I)]
+        if materials and all(v == "papel" for v in materials) and tissue_types and all(tissue_types):
+            return ("手帕/纸巾类型", "纸巾类型", "手帕类型")
     if term == "manoplas":
+        oven = r'\bmanoplas\s+(?:para(?:\s+el)?|de)\s+horno\b'
+        if re.search(oven, source_text, re.I) and not re.search(
+                r'\b(?:sin|no)\b[^.;\n]{0,30}\bmanoplas\b', source_text, re.I):
+            phrases = [oven]
+            # A repeated noun is licensed only by an explicit reference to
+            # the same numbered oven-mitt set, never a separate bath mitt.
+            for size in re.findall(r'\bjuego\s+de\s+(\d+)\s+manoplas\s+(?:para(?:\s+el)?|de)\s+horno\b', source_text, re.I):
+                phrases.append(r'\bel\s+juego\s+est[aá]\s+compuesto\s+por\s+' + re.escape(size) + r'\s+manoplas\b')
+            if _source_term_only_in_phrases(source_text, r'\bmanoplas\b', *phrases):
+                return ('烤箱手套', '烤箱隔热手套', '厨房隔热手套', '隔热手套')
         # A complete glove-type attribute names mittens. Bath mitts are a
         # different qualified sense; never borrow winter context from a title.
         if _source_term_only_in_phrases(
                 source_text, r"\bmanoplas\b",
                 r"\btipo\s+de\s+guantes\s*[:：]\s*manoplas\s*(?=[;；\n]|$)"):
+            return ("连指手套", "并指手套")
+        if _source_term_only_in_phrases(
+                source_text, r"\bmanoplas\b", r"\bgorro\s+y\s+manoplas\b(?!\s+(?:de|para)\b)"):
             return ("连指手套", "并指手套")
         if _source_term_only_in_phrases(
                 source_text, r"\bmanoplas\b",
@@ -764,12 +986,28 @@ def _semantic_aliases(source_term: str, source_text: str, canonical: str) -> tup
             source_text, r"\bpaños?\b", r"\bpaños?\s+de\s+cocina\b"):
         return tuple(dict.fromkeys((canonical, *_SEMANTIC_TARGET_ALIASES.get(term, ()),
             "厨房用布", "厨房巾", "厨房抹布", "厨房毛巾", "厨房清洁布")))
+    if term == "detergente" and _source_term_only_in_phrases(
+            source_text, r"\bdetergentes?\b", r"\bdetergente\s+para\s+lavadoras\b"):
+        return ("洗衣机清洁剂", "洗衣机清洗剂")
     if term in {"detergente", "detergentes"} and _source_term_only_in_phrases(
             source_text, r"\bdetergentes?\b", r"\btipo de detergente de limpieza de WC\s*[:：]"):
         return ("洁厕剂", "马桶清洁剂", "厕所清洁剂")
     if term in {"paño", "paños"} and _source_term_only_in_phrases(
             source_text, r"\bpaños?\b", r"\bpaños?\s+hidrof[ií]licos?\b"):
-        return ("吸水布", "亲水布")
+        return ("吸水布", "亲水布", "亲水巾", "吸水巾")
+    if term == "paño" and re.search(
+            r'\bTipo de peeling\s*/\s*mascarilla\s*[:：]\s*Mascarilla hidratante\b', source_text, re.I
+    ) and _source_term_only_in_phrases(
+            source_text, r'\bpaño\b',
+            r'(?:^|[;；\n])\s*(?:Sustancia|Tipo de dispensador)\s*[:：]\s*Paño\s*(?=[;；\n]|$)'):
+        return ("巾片", "布片", "面膜布")
+    if term == "goma" and _source_term_only_in_phrases(
+            source_text, r"\bgomas?\b", r"\bregaliz\s+dulce\s+de\s+goma\b"):
+        return ("甘草软糖", "软质甘草糖")
+    if term == "iluminación" and _source_term_only_in_phrases(
+            source_text, r"\biluminación\b",
+            r"\bdespertador\s+digital\s+con\s+iluminación\s+que\s+cambia\s+de\s+color\b"):
+        return ("变色照明", "变色灯光", "可变色灯光")
     if term == "goma":
         gummy_phrases = [r"\bositos\s+de\s+goma\b"]
         # Exact affirmative attribute values only. A negated or merely
@@ -785,9 +1023,9 @@ def _semantic_aliases(source_term: str, source_text: str, canonical: str) -> tup
     # consume it when no separate wood occurrence remains in this field.
     # Bamboo fibre likewise names a textile material, not a solid bamboo item.
     if source_term.casefold() == "madera":
-        remaining = re.sub(r"\baspecto\s+de\s+madera\b", " ", source_text, flags=re.I)
+        remaining = re.sub(r"\b(?:aspecto\s+de|imitación)\s+madera\b", " ", source_text, flags=re.I)
         if remaining != source_text and not re.search(r"\bmadera\b", remaining, re.I):
-            return ("木纹", "木质外观", "木材外观")
+            return ("仿木纹", "木纹", "木质外观", "木材外观")
         remaining = re.sub(r'\bmasilla\s+para\s+madera\b', ' ', source_text, flags=re.I)
         if remaining != source_text and not re.search(r'\bmadera\b', remaining, re.I):
             return ('木器', '木材', '木用')
@@ -796,7 +1034,12 @@ def _semantic_aliases(source_term: str, source_text: str, canonical: str) -> tup
     if re.fullmatch(r"cinceles?\s+de\s+madera", source_term, re.I) and canonical == "木工":
         return ("木工凿", "木工用凿", "木材加工凿")
     if source_term.casefold() == "bambú":
-        remaining = re.sub(r"\bfibras?\s+de\s+bambú\b", " ", source_text, flags=re.I)
+        remaining = re.sub(r"\b(?:fibras?|viscosa)\s+de\s+bambú\b", " ", source_text, flags=re.I)
+        if remaining != source_text and not re.search(r"\bbambú\b", remaining, re.I):
+            return ("竹纤维",)
+        # This construction describes the microfiber, as distinct from the
+        # material of an entire object denoted by a generic “de bambú”.
+        remaining = re.sub(r"^\s*bayetas?\s+de\s+microfibra\s+de\s+bambú\b", " ", source_text, flags=re.I)
         if remaining != source_text and not re.search(r"\bbambú\b", remaining, re.I):
             return ("竹纤维",)
         # Retail sock titles/prose use calcetines de bambú for bamboo textile.
@@ -807,6 +1050,8 @@ def _semantic_aliases(source_term: str, source_text: str, canonical: str) -> tup
                 and not re.search(r'\b(?:no|sin)\b[^.;\n]{0,35}' + textile, source_text, re.I)
                 and not re.search(r'\b(?:para|de)\s+' + textile, source_text, re.I)):
             remaining = re.sub(textile, ' ', source_text, flags=re.I)
+            remaining = re.sub(r'\bviscosa\s+de\s+bambú\b', ' ', remaining, flags=re.I)
+            remaining = re.sub(r'\bproducto\s+hecho\s+con\s+bambú\b', ' ', remaining, flags=re.I)
             remaining = re.sub(r'\b\d+(?:[.,]\d+)?\s*%\s*(?:de\s+)?bambú\b', ' ', remaining, flags=re.I)
             if not re.search(r'\bbambú\b', remaining, re.I):
                 return ('竹纤维',)
@@ -823,6 +1068,38 @@ def _semantic_aliases(source_term: str, source_text: str, canonical: str) -> tup
     # rather than an additional lamp product. Do not waive generic product
     # nouns or borrow the qualifying phrase from another source field.
     if source_term.casefold() == "iluminación":
+        if _source_term_only_in_phrases(source_text, r'\biluminación\b',
+                r'\bcon\s+iluminación\s+blanca\s+o\s+de\s+color\b'):
+            aliases.extend(('白色或彩色照明', '白光或彩光'))
+        # A qualified lighting function/effect is not an extra lamp product.
+        # Consume every occurrence, so an unrelated second product keeps its
+        # original canonical check. Do not borrow context from other fields.
+        lighting_functions = (
+            (r'\biluminación\s+acogedora\b', ("温馨照明", "温馨灯光")),
+            (r'\biluminación\s+festiva\b', ("节日照明",)),
+            (r'\biluminación\s+sutil\b', ("柔和灯光", "柔和照明")),
+            (r'\biluminación\s+ambiente\b', ("氛围照明", "环境照明")),
+            (r'\bfunciones\s+de\s+iluminación\b', ("灯光模式", "照明模式")),
+            (r'\biluminación\s+de\s+pared\s+multicolor\b', ("多彩墙面灯", "多彩墙面照明")),
+        )
+        for phrase, localized in lighting_functions:
+            # A schema key naming a lighting installation is not a second
+            # lamp claim. Strip only the complete key, never its value.
+            function_source = re.sub(
+                r'(?:^|[;；\n])\s*Tipo de instalación de iluminación\s*[:：]',
+                '; ', source_text, flags=re.I)
+            if _source_term_only_in_phrases(function_source, r'\biluminación\b', phrase):
+                aliases.extend(localized)
+        if (re.search(r'\btablero\s+de\s+dibujo\b', source_text, re.I)
+                and _source_term_only_in_phrases(source_text, r'\biluminación\b', r'\biluminación\s+LED\b')):
+            aliases.extend(("LED亮度", "LED 亮度"))
+        if (re.search(r'\blámpara\s+de\s+pared\s+solar\b', source_text, re.I)
+                and _source_term_only_in_phrases(source_text, r'\biluminación\b', r'\biluminación\s+automática\b')):
+            aliases.append("照明")
+        if (re.search(r'\bguirnalda\s+de\s+luces\b', source_text, re.I)
+                and _source_term_only_in_phrases(source_text, r'\biluminación\b',
+                     r'\b(?:controla\s+la|encender\s+y\s+apagar\s+la)\s+iluminación\b')):
+            aliases.extend(("照明", "灯光"))
         # Here illumination is the function of the explicitly named wall
         # lamp, not another product. Require both phrases in this field;
         # a lamp title cannot authorize an unrelated prose omission.
@@ -887,6 +1164,28 @@ def _semantic_aliases(source_term: str, source_text: str, canonical: str) -> tup
                 and re.search(r"\bcomo\s+un\s+paño\s+sobre\s+la\s+cara\b", source_text, re.I)):
             aliases.extend(("布片", "面膜布", "面膜"))
     if source_term.casefold() == 'calcetines':
+        # Complete title senses. Isolated qualifiers elsewhere in a paragraph
+        # do not satisfy a missing sock noun or identify a separate item.
+        title_senses = (
+            (r"calcetines\s+noruegos", ("挪威袜",)),
+            (r"calcetines\s+(?:para|de)\s+estar\s+por\s+casa", ("居家袜", "家居袜")),
+            (r"calcetines\s+de\s+estar\s+por\s+casa\s+para\s+niña", ("女童居家袜", "女童家居袜")),
+            (r"calcetines\s+navideños\s+infantiles", ("儿童圣诞袜",)),
+            (r"calcetines\s+exfoliantes\s+footsteps", ("去角质袜",)),
+            (r"calcetines\s+de\s+viaje", ("旅行袜",)),
+            (r"calcetines\s+de\s+mezcla\s+de\s+lana", ("羊毛混纺袜",)),
+            (r"calcetines\s+de\s+felpa", ("毛圈袜",)),
+            (r"calcetines\s+de\s+chenilla", ("雪尼尔袜",)),
+            (r"calcetines\s+infantiles", ("儿童袜",)),
+            (r"calcetines\s+de\s+esquí\s+de\s+lana\s+para\s+mujer", ("女士羊毛滑雪袜",)),
+            (r"calcetines\s+de\s+esquí\s+de\s+lana\s+para\s+hombre", ("男士羊毛滑雪袜",)),
+            (r"calcetines\s+de\s+senderismo", ("徒步袜",)),
+            (r"calcetines\s+footies", ("船袜",)),
+            (r"calcetines\s+de\s+trabajo", ("工作袜",)),
+        )
+        for pattern, localized in title_senses:
+            if re.fullmatch(pattern, source_text.strip(), re.I):
+                aliases.extend(localized)
         for pattern, alias in (
             (r"\bcalcetines\s+calados\b", "镂空袜"),
             (r"\bcalcetines(?:\s+de\s+senderismo)?\s+t[eé]rmicos?\b", "保暖袜"),
@@ -989,6 +1288,14 @@ def _normalize_numeric_syntax(value: str) -> str:
     return text
 
 
+def _explicit_included_pencil_count(value: str) -> int:
+    """Count singular items only in this complete positive inclusion list."""
+    return len(re.findall(
+        r"(?:^|[\n.;])\s*incluye\s+[1-9]\d*\s+dados\s+y\s+un\s+l[áa]piz\b",
+        str(value or ""), re.I,
+    ))
+
+
 def _numbers(value: str) -> Counter[str]:
     text = _normalize_numeric_syntax(value)
     # A literal protected 3D/2D token cannot authorize an unrelated 3/2-piece
@@ -1001,12 +1308,24 @@ def _numbers(value: str) -> Counter[str]:
     quadruple_outlets = re.findall(r"\bregleta\s+de\s+enchufes\s+cu[áa]druple\b", text, re.I)
     if quadruple_outlets:
         numbers["4"] += len(quadruple_outlets)
+    # An explicit inclusion-list item is a count, not a generic article.
+    # Keep this tied to a complete own-field dice-and-pencil enumeration;
+    # arbitrary ``un`` text, other fields and negative/prose prefixes must
+    # not authorize an otherwise unsupported one-item claim.
+    included_pencils = _explicit_included_pencil_count(text)
+    if included_pencils:
+        numbers["1"] += included_pencils
     # Spelled-out quantities are still own-field source facts. Restrict this
     # to complete cardinal + counted-noun phrases, not brand/game names or
     # pronouns. Unsupported compound numbers must not become their last digit.
     spanish_cardinals = {"dos": "2", "tres": "3", "cuatro": "4", "cinco": "5",
                          "seis": "6", "siete": "7", "ocho": "8", "nueve": "9", "diez": "10"}
-    counted_nouns = r"(?:unidades|piezas|pares|rollos|dispositivos|puertos|pestañas|altavoces|bolsillos|modos|horas|pendientes|cajas|colores|posiciones)"
+    # A measured duration, not an arbitrary article/pronoun. Compound-number
+    # suffixes must not silently authorize a one-hour claim.
+    for match in re.finditer(r'\buna\s+hora\b', text, re.I):
+        if not re.search(r'\b(?:veinti|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|cien|ciento|mil)\s*(?:y\s*)?$', text[:match.start()], re.I):
+            numbers['1'] += 1
+    counted_nouns = r"(?:unidades|piezas|pares|rollos|dispositivos|puertos|pestañas|altavoces|bolsillos|modos|horas|pendientes|cajas|colores|posiciones|intensidades\s+de\s+luz)"
     for match in re.finditer(rf"\b({'|'.join(spanish_cardinals)})\s+(?:pequeñ[oa]s\s+)?{counted_nouns}\b", text, re.I):
         prefix = text[:match.start()]
         # A conjunction after a counted noun starts another quantity, e.g.
@@ -1032,7 +1351,7 @@ def _numbers(value: str) -> Counter[str]:
     # such as ``一种``/``一天`` occur in ordinary descriptions even when the
     # Spanish source contains no number.  ``块`` is included for phrases such
     # as ``三块面板``.
-    quantity_units = set("个件只片颗粒张页套人组支条把盒包瓶罐袋卷双位端口环块层伏瓦毫升升克公斤厘米毫米米小时款")
+    quantity_units = set("个件只片颗粒张页套人组支条把盒包瓶罐袋卷双位端口环块层伏瓦毫升升克公斤厘米毫米米小时款档")
     digit_chars = set(chinese_digits) | set("0123456789")
     for index, char in enumerate(text):
         if char not in chinese_digits:
@@ -1396,7 +1715,8 @@ def _detail_boolean_findings(source_text, target):
         (r"\bgluten\b", r"麸质"), (r"\blactosa\b", r"乳糖"),
         (r"\b(?:perfume|perfumad[oa])\b", r"香(?:料|精|型|味)|(?:无|有)香|^(?:是否)?香[薰氛]$"),
         (r"\bjab[oó]n\b", r"皂"), (r"\baz[uú]car(?:es)?\b", r"(?<!乳)糖"),
-        (r"^aclarado$", r"冲洗|免洗"))
+        (r"^aclarado$", r"冲洗|免洗"),
+        (r"^incluye\s+paño\s+de\s+respiraci[oó]n$", r"^(?:是否)?含(?:人工)?呼吸(?:防护)?面巾$"))
     bools = {"si": True, "sí": True, "yes": True, "true": True, "是": True,
              "no": False, "false": False, "否": False}
     source_pairs = parse_structured_details(source_text)
@@ -1581,8 +1901,19 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
             if not _fact_applies_to_field(fact, field_name):
                 continue
             aliases = _semantic_aliases(source_term, source_text, canonical)
+            # The same SKU title may disambiguate an ambiguous noun, but
+            # cannot supply a missing measurement/model. Explicit tapones
+            # identity plus passive silicone ear-protection prose is required;
+            # generic audio headphones and additional audio objects stay gated.
+            if (field_name == 'description' and source_term.casefold() == 'auriculares'
+                    and re.match(r'^Tapones con reducción de ruido\s*$', source.name_es, re.I)
+                    and re.search(r'\bauriculares con cancelación de ruido\b', source_text, re.I)
+                    and re.search(r'\bsilicona\b', source_text, re.I)
+                    and not re.search(r'\b(?:bluetooth|música|micrófono|altavoz|batería|USB)\b', source_text, re.I)
+                    and not re.search(r'\b(?:otros|otros tipos de|también incluye)\s+auriculares\b', source_text, re.I)):
+                aliases = tuple(aliases) + ('降噪耳塞', '隔音耳塞')
             represented = any(alias.casefold() in target.casefold() for alias in aliases)
-            if (source_term.casefold() in {"calcetines", "detergente", "detergentes", "paño", "paños", "goma"}
+            if (source_term.casefold() in {"calcetines", "detergente", "detergentes", "paño", "paños", "goma", "manoplas", "auriculares"}
                     and not re.search(r"\b(?:sin|no contiene|no incluye|no es|no son)\s+" + re.escape(source_term) + r"\b", source_text, re.I)):
                 # An explicitly negated rendering is not preservation of a
                 # positive source fact. Keep all other hard guards active.
@@ -1603,8 +1934,42 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                 affirmative = re.sub(r"(?:不是|并非|不属于|不含|没有|无|非|不)\s*(?:液体衣物洗涤剂|洗衣液)", "", target)
                 represented = (any(alias in affirmative for alias in ("洗衣液", "液体衣物洗涤剂"))
                                and not re.search(r"洗洁精|洗衣粉|洗衣凝珠|洗涤凝珠|洗碗粉|洗碗机粉", target))
+            if (fact_type == "PRODUCT_TYPE" and source_term.casefold() == "detergente"
+                    and re.search(r"\bdetergente\s+para\s+lavadoras\b", source_text, re.I)
+                    and re.search(r"\bdetergente\s+para\s+platos\b", source_text, re.I)
+                    and not re.search(r"\b(?:sin|no contiene|no incluye|no es)\s+detergente\b", source_text, re.I)):
+                # Two explicitly different products need their own positive
+                # matches. A generic 清洁剂 is not evidence for both.
+                qualified = ("洗衣机清洁剂", "洗衣机清洗剂", "洗洁精", "餐具洗涤剂")
+                positive = re.sub(r"(?:不是|并非|不含|没有|无|非|不)\s*(?:"
+                                  + "|".join(qualified) + ")", "", target)
+                represented = (any(term in positive for term in qualified[:2])
+                               and any(term in positive for term in qualified[2:]))
             if fact_type == "MATERIAL":
                 represented = represented or _structured_material_atom(source_term, source_text, target, field_name)
+                if (source_term.casefold() in {"madera", "bambú"}
+                        and not re.search(r'\b(?:sin|no contiene|no es)\s+' + re.escape(source_term) + r'\b', source_text, re.I)):
+                    affirmative = target
+                    for alias in sorted(aliases, key=len, reverse=True):
+                        affirmative = re.sub(r'(?:不是|并非|不采用|不含|没有|无|非|不)\s*' + re.escape(alias), '', affirmative)
+                    represented = (any(alias.casefold() in affirmative.casefold() for alias in aliases)
+                                   or _structured_material_atom(source_term, source_text, affirmative, field_name))
+                if (not represented and field_name == "details" and source_term.casefold() == "madera"
+                        and _source_term_only_in_phrases(source_text, r"\bmadera\b", r"\bmadera\s+MDF\b")):
+                    represented = _paired_mdf_material(source_text, target, allow_literal=True)
+            if (field_name == "details" and fact_type == "PRODUCT_TYPE"
+                    and source_term.casefold() == "paño" and canonical == "清洁布"):
+                if _source_term_only_in_phrases(
+                        source_text, r"\bpaño\b",
+                        r"(?:^|[;；\n])\s*Tipo de paño / panel provisto de imprimación: Lienzo tensado(?=[;；\n]|$)"):
+                    represented = bool(re.search(
+                        r"(?:^|[;；\n])\s*带底涂层的画布／画板类型：绷紧画布(?=[;；\n]|$)", target
+                    )) and "清洁布" not in target and "抹布" not in target
+                form = _colour_catcher_form(source, source_text, target)
+                if form is not None:
+                    represented = form
+                elif not represented:
+                    represented = _paired_facial_cloth_format(source_text, target)
             if source_term.casefold() in {"goma", "gomas"} and canonical == "橡皮擦":
                 affirmative_target = re.sub(
                     r"(?:不含|没有|无|非|不是)\s*橡皮(?:擦)?|橡皮(?:筋|圈|带)", "", target)
@@ -1713,6 +2078,14 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
             extra = count - allowed_source_numbers.get(value, 0)
             if extra > 0:
                 duplicated[value] += extra
+        # This newly recognized singular item permits its source occurrence,
+        # never arbitrary additional one-item claims elsewhere in the target.
+        # Keep the check scoped to the complete inclusion phrase above; other
+        # existing repetition/equivalence contracts remain unchanged.
+        if _explicit_included_pencil_count(source_text):
+            extra_ones = target_numbers.get("1", 0) - source_numbers.get("1", 0)
+            if extra_ones > 0:
+                duplicated["1"] = max(duplicated.get("1", 0), extra_ones)
         if dropped:
             findings.append(QAFinding("NUMERIC_DROPPED", "BLOCKER", field_name, {"source": dict(source_numbers), "target": dict(target_numbers), "missing": dict(dropped)}, source=source_text, target=target, message="numeric fact dropped", blocking=True))
         if duplicated:
@@ -1722,8 +2095,15 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
             # A verified complete brand span is not a size. Scan any XXL
             # outside that span normally, including when both roles occur.
             technical_source = re.sub(r'\bXXL\s+Nutrition\b', ' ', technical_source, flags=re.I)
+            technical_source = _reviewed_name_brand_scan_source(source, technical_source, semantic_facts)
+        technical_source = _din_standard_scan_view(technical_source)
+        technical_target = _din_standard_scan_view(target)
         protected = protect_text(_capacity_scan_view(technical_source))
-        target_protected = protect_text(_capacity_scan_view(target))
+        target_protected = protect_text(_capacity_scan_view(technical_target))
+        mdf_material_preserved = (field_name == "details"
+            and target_protected.tokens != protected.tokens
+            and _has_casefold_token(technical_source, "MDF")
+            and _paired_mdf_material(source_text, target))
         def strict_key(kind, value):
             # Quantified technical tokens already use whitespace equivalence
             # below for preservation; their changed/added comparison must
@@ -1738,7 +2118,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                     continue
                 if kind == "TECH" and _is_omittable_display_brand_tech(source_text, value, target, semantic_facts=semantic_facts, field_name=field_name):
                     continue
-                if kind == "TECH" and _is_allowed_translated_tech_token(source_text, value, target):
+                if kind == "TECH" and (mdf_material_preserved and value.casefold() == "mdf"
+                        or _is_allowed_translated_tech_token(source_text, value, target)):
                     continue
                 if kind == "TECH" and _has_casefold_token(target, value):
                     continue
@@ -1767,6 +2148,9 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                     actual_count = _casefold_token_count(target, value)
                 else:
                     expected_count, actual_count = source_text.count(value), target.count(value)
+                    if value == "DIN13164":
+                        expected_count = technical_source.count(value)
+                        actual_count = technical_target.count(value)
                 if kind in {"CAPACITY", "BATTERY_CAPACITY", "POWER", "VOLTAGE"}:
                     compact_value = re.sub(r"\s+", "", value).casefold()
                     compact_source = re.sub(r"\s+", "", _capacity_scan_view(source_text)).casefold()
@@ -1774,7 +2158,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                     expected_count = compact_source.count(compact_value)
                     actual_count = compact_target.count(compact_value)
                 if actual_count < expected_count:
-                    if kind == "TECH" and _is_allowed_translated_tech_token(source_text, value, target):
+                    if kind == "TECH" and (mdf_material_preserved and value.casefold() == "mdf"
+                        or _is_allowed_translated_tech_token(source_text, value, target)):
                         continue
                     if kind == "TECH" and _is_omittable_display_brand_tech(source_text, value, target, semantic_facts=semantic_facts, field_name=field_name):
                         continue

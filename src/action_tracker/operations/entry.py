@@ -11,6 +11,7 @@ from ..database.production import validate_production_database
 from ..services.gitutil import git_commit_info
 from ..services.runtime import is_process_alive
 from .backup import backup_sqlite
+from .batch_staging import managed_recovery_receipt
 from .contracts import StepResult
 from .preflight import production_preflight
 from .runner import ProductionRunner
@@ -18,6 +19,18 @@ from .runner import ProductionRunner
 
 def run_production(cfg: dict[str, Any], *, business_date: str, resume: bool = False, from_step: str | None = None,
                    dry_run: bool = False, no_network: bool = False, run_id: str | None = None) -> dict[str, Any]:
+    from .file_pipeline import enabled, run_file_daily
+    if enabled(cfg):
+        if resume and run_id and not from_step and not dry_run:
+            from .file_services import current_source
+            source = current_source(cfg)
+            if source.run_id != run_id or source.export_date != business_date:
+                raise ValueError("FILE_RESUME_NOT_COMMITTED_HEAD")
+            return {"state": "ALREADY_COMMITTED", "run_id": run_id, "sku_count": len(source.records),
+                    "commit_id": source.source_commit_id, "network": False, "exit_code": 0}
+        if resume or from_step or dry_run or no_network or run_id:
+            raise ValueError("FILE_PIPELINE_REQUIRES_FRESH_LIVE_RUN")
+        return run_file_daily(cfg, business_date=business_date)
     root = Path(cfg["project_root"]) / "runtime" / "reports" / "daily"
     db = database_path(cfg)
     report_root = Path(cfg["project_root"]) / "runtime" / "reports" / "daily"
@@ -213,9 +226,16 @@ def run_production(cfg: dict[str, Any], *, business_date: str, resume: bool = Fa
             return StepResult("SUCCESS", {"delegated": True, "commit_status": "FULL_COMMIT", "commit_id": commit_id, "recovery": recovered})
         return StepResult("SUCCESS", {"delegated": True, "commit_status": status, "commit_id": result.get("commit_id"), "reason": "compatibility export handled by delegated chain"})
 
+    def backup_step() -> StepResult:
+        receipt = managed_recovery_receipt(cfg, db)
+        if receipt is None:
+            dest = Path(cfg["paths"]["backups"]) / business_date / f"{run_id}.sqlite3"
+            receipt = backup_sqlite(db, dest, run_id=run_id, code_version=git_commit_info())
+        return StepResult("SUCCESS", receipt)
+
     steps: dict[str, Any] = {
         "PREFLIGHT": lambda: StepResult("SUCCESS", {**production_preflight(cfg, db, report_root), "code_version": git_commit_info()}),
-        "BACKUP": lambda: StepResult("SUCCESS", backup_sqlite(db, Path(cfg["paths"]["backups"]) / business_date / f"{run_id}.sqlite3", run_id=run_id, code_version=git_commit_info())),
+        "BACKUP": backup_step,
         "COLLECTION": collect_existing_chain,
         "QA": qa_step,
         "DB_COMMIT": db_commit_step,

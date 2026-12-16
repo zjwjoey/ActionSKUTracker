@@ -239,7 +239,8 @@ class QwenMTProvider:
             text = text.rsplit("```", 1)[0].strip()
         return text
 
-    def _translate_one(self, request: TranslationRequest, field_name: str, *, _minimal_fallback: bool = False) -> tuple[str, str, str, str, Mapping[str, Any], int]:
+    def _translate_one(self, request: TranslationRequest, field_name: str, *,
+                       _minimal_fallback: bool = False, single_attempt: bool = False) -> tuple[str, str, str, str, Mapping[str, Any], int]:
         compatible = "/compatible-mode/" in self.base_url
         payload, meta = (self._build_compatible_payload(request, field_name) if compatible else self._build_native_payload(request, field_name))
         request_json = _canonical(payload)
@@ -260,7 +261,8 @@ class QwenMTProvider:
             headers["X-DashScope-WorkSpace"] = workspace
         http_request = urllib.request.Request(url, data=request_json.encode("utf-8"), method="POST", headers=headers)
         last_error: ProviderError | None = None
-        for attempt in range(self.max_retries + 1):
+        retries_allowed = 0 if single_attempt else self.max_retries
+        for attempt in range(retries_allowed + 1):
             self._wait_for_request_slot()
             started = time.monotonic()
             try:
@@ -301,7 +303,7 @@ class QwenMTProvider:
                 # extensions with a generic 400.  Retry once with the
                 # documented minimal wire contract; this is a payload-shape
                 # fallback, not a network retry and does not relax any QA.
-                if exc.code == 400 and compatible and self.include_optional_options and not _minimal_fallback:
+                if exc.code == 400 and compatible and self.include_optional_options and not (_minimal_fallback or single_attempt):
                     self._optional_options_disabled = True
                     return self._translate_one(request, field_name, _minimal_fallback=True)
                 if exc.code == 400:
@@ -333,12 +335,18 @@ class QwenMTProvider:
                 last_error.request_id = request.request_id or None
                 last_error.retry_count = attempt
                 last_error.latency_ms = int((time.monotonic() - started) * 1000)
-            if not last_error.retryable or attempt >= self.max_retries:
+            if not last_error.retryable or attempt >= retries_allowed:
                 break
             time.sleep(self.backoff_seconds * (2 ** attempt))
         raise last_error or ProviderError("QWEN_UNKNOWN_ERROR")
 
-    def translate(self, request: TranslationRequest) -> TranslationResponse:
+    def translate_once(self, request: TranslationRequest) -> TranslationResponse:
+        """Make one wire request for a durable, field-scoped provider intent."""
+        if len(request.requested_fields) != 1:
+            raise ProviderError("QWEN_SINGLE_FIELD_REQUIRED")
+        return self.translate(request, single_attempt=True)
+
+    def translate(self, request: TranslationRequest, *, single_attempt: bool = False) -> TranslationResponse:
         key = os.environ.get(self.api_key_env)
         if not key:
             raise ProviderError("QWEN_API_KEY_MISSING")
@@ -349,7 +357,7 @@ class QwenMTProvider:
         request_id = request.request_id or str(uuid.uuid4())
         retries = 0
         for field_name in request.requested_fields:
-            value, rq, rs, rid, used, retry_count = self._translate_one(request, field_name)
+            value, rq, rs, rid, used, retry_count = self._translate_one(request, field_name, single_attempt=single_attempt)
             normalized[field_name] = value
             request_hashes.append(rq); response_hashes.append(rs); retries += retry_count
             for key, val in used.items():

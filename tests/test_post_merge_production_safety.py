@@ -216,6 +216,8 @@ def test_backup_reopens_and_validates_identity(tmp_path):
 
 
 def test_sqlite_primary_rejects_formal_daily_runner(monkeypatch, tmp_path, capsys):
+    # Build the CLI before patching so lazy command imports retain real settings.
+    cli.build_parser()
     cfg = {"storage": {"mode": "SQLITE_PRIMARY"}, "paths": {"logs": tmp_path / "logs"}, "project_root": tmp_path}
     from action_tracker import config, log
     monkeypatch.setattr(config, "load_settings", lambda: cfg)

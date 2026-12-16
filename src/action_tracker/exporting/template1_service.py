@@ -1,10 +1,12 @@
 """Template 1 编排：历史 Presence union + 今日 ES/ZH 两张清单。"""
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import hashlib
 import json
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,7 @@ import openpyxl
 
 from .dictionary_join import load_dictionary_context
 from .repair import ExportRepairEngine
-from .history import HistoryExportError, build_presence_rows, load_presence_history
+from .history import HistoryExportError, HistorySourceStat, PresenceHistory, build_presence_rows, load_presence_history
 from .service import (
     ExportValidationError,
     ExportSource,
@@ -39,6 +41,33 @@ from .service import (
 from .template1 import CATALOG_HEADERS, HISTORY_HEADERS, TEMPLATE1_VERSION, verify_template1_xlsx, write_template1_xlsx
 
 
+def _attach_file_current_observation(history: PresenceHistory, source: ExportSource) -> PresenceHistory:
+    """Add Template 1's today column with evidence independent of weekly catalogs."""
+    date = source.export_date
+    if source.kind != "FILE_CURRENT" or not history.strict_weekly or date in history.dates:
+        return history
+    if source.directory is None:
+        raise HistoryExportError("TEMPLATE1_CURRENT_OBSERVATION_MISSING")
+    path = source.directory / "products_normalized.csv"
+    report = json.loads((source.directory / "run_report.json").read_text(encoding="utf-8"))
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        observed = [str(row.get("sku") or "").strip() for row in csv.DictReader(file)]
+    ids = set(observed)
+    proof_counts = ("today_sku", "sitemap_sku_count", "listing_sku_count", "both_sources_count")
+    if (not ids or "" in ids or len(ids) != len(observed) or ids != {str(row.get("sku") or "") for row in source.records}
+            or report.get("qa_state") != "PASS" or report.get("observation_complete") is not True
+            or report.get("presence_mode") != "FULL" or report.get("presence_access_state") != "NORMAL"
+            or any(report.get(key) != len(ids) for key in proof_counts)):
+        raise HistoryExportError(f"TEMPLATE1_CURRENT_OBSERVATION_INCOMPLETE: {date}")
+    presence = {sku: {**cells, date: int(sku in ids)} for sku, cells in history.presence_by_sku.items()}
+    for sku in ids - history.excluded_skus - presence.keys():
+        presence[sku] = {date: 1}
+    stat = HistorySourceStat(date, str(path), len(ids), len(ids), 0, True, True, True, "A",
+                             f"FILE_DAILY_CURRENT:{source.presence_source_commit_id}")
+    return replace(history, dates=tuple(sorted((*history.dates, date))), presence_by_sku=presence,
+                   source_stats=tuple(sorted((*history.source_stats, stat), key=lambda source_stat: source_stat.date)))
+
+
 def export_template1(
     cfg: dict[str, Any], *, export_date: str, run_id: str | None = None,
     with_images: bool = False, selection_id: str | None = None,
@@ -54,11 +83,17 @@ def export_template1(
         profile = load_profile(cfg, language="es", no_images=True)
         source = resolve_formal_source(cfg, export_date=export_date, requested_run_id=run_id, profile=profile)
         artifact_source_commit_id = source.source_commit_id or _commit_id_for_run(_database_path(cfg), source.run_id)
-        records = list(source.records)
+        if selection_id and research_release and source.kind == "FILE_CURRENT":
+            raise ExportValidationError("FILE_STRICT_RELEASE_REQUIRES_FULL_CATALOG")
+        history = load_presence_history({**cfg, "history_observation_end_date": export_date})
+        historical_skus = set(history.presence_by_sku)
+        history = _attach_file_current_observation(history, source)
+        records = [r for r in source.records if str(r.get("sku") or "") not in history.excluded_skus]
         selection_source_commit_id = None
         if selection_id:
             from ..extraction.selections import SelectionService
-            selection = SelectionService(_database_path(cfg)).get(selection_id)
+            from ..extraction.file_lists import FileLists
+            selection = (FileLists(cfg, "selection") if source.kind == "FILE_CURRENT" else SelectionService(_database_path(cfg))).get(selection_id)
             if not selection: raise ExportValidationError(f"SELECTION_NOT_FOUND: {selection_id}")
             members = set(selection["members"]); source_skus = {str(r.get("sku") or "") for r in records}
             missing = sorted(members - source_skus)
@@ -68,7 +103,7 @@ def export_template1(
         validate_source_records(records, export_date=export_date)
         validate_spanish_source_fields(records)
         es_rows = build_es_rows(records)
-        es_rows, es_note_cleanup = _clean_delivery_notes(cfg, es_rows, language="es")
+        es_rows, es_note_cleanup = _clean_delivery_notes(cfg, es_rows, language="es", business=research_release)
         template_source = ExportSource(
             export_date=source.export_date, run_id=source.run_id, kind=source.kind,
             records=tuple(records), source_master_file_hash=source.source_master_file_hash,
@@ -94,7 +129,6 @@ def export_template1(
                 f"unresolved={repair_audit.get('unresolved_blocking_count', 0)};"
                 f"field_pass_rate={repair_audit.get('field_pass_rate', 0):.4f}"
             )
-        history = load_presence_history(cfg)
         history_rows = build_presence_rows(
             history, export_date=export_date, current_records=records,
             zh_rows=zh_rows, dictionary=dictionary,
@@ -104,6 +138,8 @@ def export_template1(
             raise
         raise ExportValidationError(str(exc)) from exc
 
+    if selection_id and source.kind == "FILE_CURRENT":
+        history_rows = [r for r in history_rows if r["编号"] in members]
     current_skus = {str(row.get("编号") or "").strip() for row in es_rows}
     if {str(row.get("编号") or "").strip() for row in zh_rows} != current_skus:
         raise ExportValidationError("TEMPLATE1_ES_ZH_SKU_SET_MISMATCH")
@@ -151,7 +187,7 @@ def export_template1(
     repair_report_path = output.with_suffix(".repair-report.json")
     manifest = {
         "template_id": "action_full_template_1",
-        "template_version": TEMPLATE1_VERSION,
+        "template_version": 4 if history.strict_weekly else TEMPLATE1_VERSION,
         "history_fixed_headers": list(HISTORY_HEADERS),
         "delivery_note_cleanup": {"es": es_note_cleanup, "zh": final_zh.delivery_note_cleanup},
         "release_mode": mode.casefold(),
@@ -165,7 +201,7 @@ def export_template1(
         "source_hash": _hash_records(records),
         "history_union_sku_count": len(history_rows),
         "current_valid_sku_count": len(current_skus),
-        "new_sku_count": sum(1 for row in history_rows if row.get(export_date) == 1 and row["编号"] not in history.presence_by_sku),
+        "new_sku_count": sum(1 for row in history_rows if row.get(export_date) == 1 and row["编号"] not in historical_skus),
         "presence_one_count": len(presence_ones),
         "es_sku_count": len(es_rows),
         "zh_sku_count": len(zh_rows),
@@ -212,7 +248,8 @@ def export_template1(
             temporary.unlink()
     if selection_id:
         from ..delivery.artifacts import ArtifactService
-        ArtifactService(_database_path(cfg)).record(
+        from ..extraction.file_lists import FileArtifacts
+        (FileArtifacts(cfg) if source.kind == "FILE_CURRENT" else ArtifactService(_database_path(cfg))).record(
             artifact_id=f"artifact_{uuid.uuid4().hex}",
             artifact_type="TEMPLATE1_XLSX", file_path=output, row_count=len(current_skus), selection_id=selection_id,
             language="multi", image_profile="excel_250_white_v1" if with_images else None,

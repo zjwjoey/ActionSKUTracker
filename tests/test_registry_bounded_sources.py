@@ -216,3 +216,32 @@ def test_full_normal_registry_still_rejects_an_extra_current_identity(tmp_path):
         db.execute("INSERT INTO products(canonical_id,official_sku,name_es,status) VALUES('ACT9999999','9999999','Unrelated','CURRENT')")
     with pytest.raises(ValueError, match='CURRENT_SKU_SET_CHANGED'):
         committed_registry_records(cfg, **kwargs)
+
+
+def test_registry_transaction_reads_same_checked_full_sources_and_rejects_drift(tmp_path):
+    from test_repository_closure import committed_fixture
+    cfg, commit = committed_fixture(tmp_path)
+    kwargs = dict(source_run_id='daily-r1', fact_commit_id=commit, business_date='2026-08-30')
+    expected = committed_registry_records(cfg, **kwargs)
+    with connect(cfg['storage']['db_path']) as db:
+        db.execute('BEGIN IMMEDIATE')
+        actual = committed_registry_records(cfg, **kwargs, transaction=db)
+        assert [{k: r.get(k) for k in ('sku', *FIELDS)} for r in actual] == [
+            {k: r.get(k) for k in ('sku', *FIELDS)} for r in expected]
+        db.execute("INSERT INTO products(canonical_id,official_sku,name_es,status) VALUES('ACT9999999','9999999','Unrelated','CURRENT')")
+        with pytest.raises(ValueError, match='CURRENT_SKU_SET_CHANGED'):
+            committed_registry_records(cfg, **kwargs, transaction=db)
+        db.rollback()
+
+
+def test_registry_transaction_reads_same_scoped_sources(tmp_path, monkeypatch):
+    cfg, _, diagnostics, _, _ = _partial(tmp_path, monkeypatch)
+    kwargs = dict(source_run_id='partial', fact_commit_id=diagnostics['commit_id'], business_date='2026-10-30')
+    expected = committed_registry_records(cfg, **kwargs)
+    with connect(cfg['storage']['db_path']) as db:
+        db.execute('BEGIN IMMEDIATE')
+        assert committed_registry_records(cfg, **kwargs, transaction=db) == expected
+        db.execute("UPDATE product_localizations SET spec='3 piezas' WHERE official_sku='1001' AND language='es'")
+        with pytest.raises(ValueError, match='SOURCE_CHANGED'):
+            committed_registry_records(cfg, **kwargs, transaction=db)
+        db.rollback()

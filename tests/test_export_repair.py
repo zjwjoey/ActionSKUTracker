@@ -468,3 +468,39 @@ def test_catalog_template1_publish_same_approved_clean_projection(tmp_path, monk
         assert all(item["source_commit_id"] == source_commit and item["row_count"] == 1 for item in artifacts)
     again = service.export_catalog(cfg, language="zh", export_date="2026-08-26", no_images=True, selection_id=selection_id)
     assert published == read(again["output"])
+
+
+def test_mano_is_only_equivalent_in_microphone_mounting_attribute():
+    from action_tracker.exporting.repair_report import _token_equivalence_allows
+
+    evidence = {"token_type": "TECH", "value": "mano"}
+    phrase = "Tipo de fijación para el micrófono: MICRÓFONO DE MANO"
+    target = "麦克风固定方式：手持式"
+    assert _token_equivalence_allows("PROTECTED_TOKEN_CHANGED", evidence, phrase, target)
+    assert not _token_equivalence_allows("PROTECTED_TOKEN_CHANGED", evidence, phrase, "麦克风固定方式：桌面式")
+    assert not _token_equivalence_allows("PROTECTED_TOKEN_CHANGED", evidence, phrase + "; Modelo: MANO", target)
+    assert not _token_equivalence_allows("PROTECTED_TOKEN_CHANGED", evidence, "Modelo: MANO", target)
+
+
+def test_business_remarks_projection_keeps_facts_and_audit(tmp_path):
+    from action_tracker.exporting import service
+    from action_tracker.exporting.excel_writer import write_catalog_xlsx
+    import openpyxl
+    for lang, original, expected in [
+        ("zh", "在售；折扣：-10%\n研究备注：Sustancia: Válido。Válido 未说明实际形态，不纳入属性统计。", "在售；折扣：-10%"),
+        ("zh", "新品；官网核对：详情7小时；描述6小时；促销", "新品；促销"),
+        ("zh", "在售；规格与详情冲突；注意：避光", "在售；注意：避光"),
+        ("es", "Nuevo；Revisar texto de origen: details_es (Válido)；Promoción", "Nuevo；Promoción"),
+    ]:
+        row = {"编号": "100", "备注": original, "产品详情": "Sustancia: Válido"}
+        cleaned, audit = service._clean_delivery_notes({}, [row], language=lang, business=True)
+        assert cleaned[0] == {**row, "备注": expected}
+        assert audit["changes"][0]["before"] == row["备注"] == original
+        for preserve in (True, False):
+            path = tmp_path / "delivery.xlsx"
+            write_catalog_xlsx(path, headers=list(row), rows=[row], workbook_format={}, preserve_annotations=preserve)
+            wb = openpyxl.load_workbook(path, read_only=True)
+            try:
+                assert wb.active["B2"].value == (original if preserve else expected)
+            finally:
+                wb.close()

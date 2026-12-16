@@ -208,3 +208,35 @@ def committed_listing_baseline(path: Path, *, expected_base_commit_id: str | Non
                         "_listing_source_date": business_date, "_listing_source_commit_id": commit_id,
                         "_listing_evidence_confidence": "UNKNOWN"})
     return result
+
+
+def file_committed_listing_baseline(cfg: dict) -> dict[str, dict]:
+    """Reuse the previous file commit's captured listing cards only."""
+    from ..operations.file_pipeline import read_current
+
+    try:
+        _, snapshot, commit = read_current(cfg)
+    except FileNotFoundError:
+        # A file pipeline bootstrapped from a workbook has no prior listing
+        # cards. Existing bounded unknown-evidence probes handle that gap.
+        return {}
+    report = json.loads((snapshot / "run_report.json").read_text(encoding="utf-8"))
+    evidence = report["listing_field_evidence"]
+    rows = evidence.get("rows")
+    if (report.get("commit_status") != "FULL_COMMIT" or report.get("dry_run") is not False
+            or evidence.get("contract") != CONTRACT or evidence.get("run_id") != commit["run_id"]
+            or evidence.get("business_date") != commit["date"]
+            or not isinstance(rows, list) or evidence.get("rows_hash") != _digest(rows)):
+        raise ValueError("FILE_LISTING_BASELINE_EVIDENCE_INVALID")
+    result = {}
+    for row in rows:
+        _validate_row(row, require_categories=True)
+        sku = row["sku"]
+        if sku in result:
+            raise ValueError("FILE_LISTING_BASELINE_DUPLICATE_SKU")
+        result[sku] = {**row, "_listing_source_run_id": commit["run_id"],
+                       "_listing_source_date": commit["date"], "_listing_source_commit_id": commit["run_id"],
+                       "_listing_evidence_ref": str(snapshot / "run_report.json"),
+                       "_listing_evidence_hash": _digest([row]),
+                       "_listing_evidence_confidence": "COMMITTED_HASH_BOUND"}
+    return result

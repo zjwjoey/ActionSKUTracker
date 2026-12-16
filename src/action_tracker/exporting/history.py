@@ -45,6 +45,8 @@ class PresenceHistory:
     seed_path: str | None
     seed_row_count: int
     excluded_months: tuple[str, ...] = ()
+    strict_weekly: bool = False
+    excluded_skus: frozenset[str] = frozenset()
 
 
 def build_history_only_rows(history: PresenceHistory) -> list[dict[str, Any]]:
@@ -55,11 +57,16 @@ def build_history_only_rows(history: PresenceHistory) -> list[dict[str, Any]]:
 _DATE_HEADER_RE = re.compile(r"^(\d{2})\.(\d{2})\.(\d{2})$")
 
 
-def load_presence_history(cfg: dict[str, Any]) -> PresenceHistory:
+def load_presence_history(cfg: dict[str, Any], *, as_of_date: str | None = None) -> PresenceHistory:
+    if as_of_date is not None:
+        cfg = {**cfg, "history_observation_end_date": _parse_iso_date(as_of_date)}
     config_path = Path(cfg.get("history_sources_path") or Path(cfg["project_root"]) / "config" / "history_sources.yaml")
     if not config_path.exists():
         raise HistoryExportError(f"HISTORY_CONFIG_MISSING: {config_path}")
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    if raw.get("mode") == "weekly_raw_catalog_v2":
+        from .weekly_history import load_weekly_history
+        return load_weekly_history(cfg, raw, as_of_date=cfg.get("history_observation_end_date"))
     excluded = raw.get("excluded_months", [])
     if not isinstance(excluded, list) or any(not isinstance(m, str) or not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", m) for m in excluded):
         raise HistoryExportError("HISTORY_EXCLUDED_MONTHS_INVALID")
@@ -140,6 +147,9 @@ def load_presence_history(cfg: dict[str, Any]) -> PresenceHistory:
     if not isinstance(include_committed, bool):
         raise HistoryExportError("HISTORY_INCLUDE_COMMITTED_INVALID")
     if include_committed:
+        from ..operations.file_pipeline import enabled as file_pipeline_enabled
+        if file_pipeline_enabled(cfg):
+            raise HistoryExportError("FILE_HISTORY_REQUIRES_ORIGINAL_WEEKLY_SOURCES")
         from ..database.integration import database_path
         db_path = Path(database_path(cfg)).resolve()
         if not db_path.is_file():
@@ -187,8 +197,15 @@ def load_presence_history(cfg: dict[str, Any]) -> PresenceHistory:
                 source_by_date[date] = HistorySourceStat(date, str(qa_path), len(obs), len(obs), 0, True, True, True, 'A', 'COMMITTED_QA_PASS:' + run['run_id'])
             for row in db.execute("SELECT official_sku,name_zh,image_url,product_url FROM products"):
                 sku = str(row['official_sku'])
-                if sku in presence and sku not in seed_rows:
-                    latest[sku] = {'name_zh': row['name_zh'], 'image_url': row['image_url'], 'product_url': row['product_url']}
+                if sku not in presence:
+                    continue
+                fields = latest.setdefault(sku, {})
+                if sku not in seed_rows:
+                    fields['name_zh'] = _first(row['name_zh'], fields.get('name_zh'))
+                    fields['image_url'] = row['image_url']
+                    fields['product_url'] = row['product_url']
+                elif not _first(fields.get('name_zh')) and _first(row['name_zh']):
+                    fields['name_zh'] = row['name_zh']
 
     # Fill absence only when the source explicitly proves completeness and
     # absence capability. Partial sources remain UNKNOWN; not observed is not 0.
@@ -230,8 +247,16 @@ def build_presence_rows(
     current_records = current_records or []
     zh_rows = zh_rows or []
     current_by_sku = {str(row.get("sku") or "").strip(): row for row in current_records}
+    current_by_sku = {sku: row for sku, row in current_by_sku.items() if sku not in history.excluded_skus}
     zh_by_sku = {str(row.get("编号") or "").strip(): row for row in zh_rows}
     all_skus = set(history.presence_by_sku) | set(current_by_sku)
+    all_skus -= history.excluded_skus
+    if history.strict_weekly and export_date is not None:
+        if export_date not in history.dates:
+            raise HistoryExportError(f"HISTORY_UNREGISTERED_PERIOD: {export_date}")
+        expected = {sku for sku, values in history.presence_by_sku.items() if values[export_date] == 1}
+        if set(current_by_sku) != expected:
+            raise HistoryExportError(f"HISTORY_CURRENT_SOURCE_CONFLICT: {export_date}")
     dates = list(history.dates)
     stats_by_date = {stat.date: stat for stat in history.source_stats}
     if export_date is not None and export_date not in dates:
@@ -254,7 +279,7 @@ def build_presence_rows(
             brand = _first((dictionary.brand_by_id.get(str(brand_id)) or {}).get("canonical_name"), brand_id)
         row: dict[str, Any] = {
             "编号": sku,
-            "中文品名": _first(zh.get("标题"), seed.get("name_zh")),
+            "中文品名": _first(zh.get("标题"), seed.get("name_zh"), old.get("name_zh")),
             "品牌": brand,
             "一级类目（中文）": _first(zh.get("分类1"), seed.get("cat1_zh")),
             "二级类目（中文）": _first(zh.get("分类2"), seed.get("cat2_zh")),

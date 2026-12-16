@@ -1,0 +1,16 @@
+file_pipeline:
+  enabled: true
+  compact_revisions: true
+  localization_apply_enabled: false
+storage:
+  mode: EXCEL_PRIMARY
+sqlite_backup_v1:
+  enabled: false
+localization:
+  registry_enabled: false
+  production_apply_enabled: false
+  auto_approval_enabled: false
+  ai:
+    enabled: false
+knowledge:
+  production_apply_enabled: false

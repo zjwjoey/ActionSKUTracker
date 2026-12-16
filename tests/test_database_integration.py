@@ -395,3 +395,63 @@ def test_primary_export_source_comes_from_sqlite_head(tmp_path: Path):
     source = _resolve_sqlite_current_source(cfg, export_date="2026-08-30", requested_run_id=None)
     assert source is not None and source.kind == "SQLITE_CURRENT"
     assert source.records[0]["sku"] == "1001"
+
+
+def test_managed_incident_prepares_independent_candidate_and_preserves_primary(tmp_path):
+    from datetime import date
+
+    import pytest
+
+    from action_tracker.database.production import ProductionDatabaseError
+    from action_tracker.database.storage_ledger import initialize_storage_ledger
+    from action_tracker.operations.backup_manager import BackupManager
+    from action_tracker.operations.backup_restore import BackupRestoreManager, critical_fingerprints
+    from action_tracker.operations.batch_recovery import BatchRecovery
+    from action_tracker.operations.batch_staging import BatchStagingManager
+    from action_tracker.operations.incident_recovery import prepare_localization_incident
+    from action_tracker.operations.storage_foundation import StorageError
+
+    cfg = _cfg(tmp_path, mode="SQLITE_PRIMARY")
+    run_id = "2026-08-30_010000"
+    head = commit_daily_bundle(cfg, _bundle(cfg, run_id=run_id), mode="SQLITE_PRIMARY")
+    primary = cfg["storage"]["db_path"]
+    with connect(primary) as db:
+        db.execute("BEGIN IMMEDIATE")
+        initialize_storage_ledger(db)
+    manager = BackupManager(primary, tmp_path / "archive", reserve_bytes=0)
+    previous = manager.run(date(2026, 12, 8))
+    before = critical_fingerprints(primary, immutable=False)
+    snapshot = tmp_path / "snapshots" / "2026-08-29" / "trusted" / "products_normalized.csv"
+    snapshot.parent.mkdir(parents=True)
+    (snapshot.parent / "run_report.json").write_text(json.dumps({
+        "run_id": "trusted", "run_date": "2026-08-29", "snapshot": str(snapshot.parent),
+        "commit_status": "FULL_COMMIT", "dry_run": False,
+    }), encoding="utf-8")
+    (snapshot.parent / "qa_report.json").write_text(json.dumps({"passed": True, "state": "PASS"}), encoding="utf-8")
+    snapshot.write_text("sku,desc_es,desc_zh\n1001,Descripcion,中文描述\n", encoding="utf-8")
+
+    with pytest.raises(ProductionDatabaseError, match="MANAGED_PRIMARY_REPAIR_REQUIRES_DEDICATED_RECOVERY"):
+        repair_primary_localization_regression(primary, trusted_snapshot=snapshot, run_id=run_id)
+
+    restore = BackupRestoreManager(manager, tmp_path / "restore")
+    with pytest.raises(StorageError, match="INCIDENT_REQUIRES_FRESH_BACKUP_OF_CURRENT_HEAD"):
+        prepare_localization_incident(
+            restore, name="wrong.sqlite3", expected_head="wrong", affected_run=run_id,
+            trusted_snapshot=snapshot, reason="fixture incident",
+        )
+    receipt = prepare_localization_incident(
+        restore, name="incident.sqlite3", expected_head=head, affected_run=run_id,
+        trusted_snapshot=snapshot, reason="fixture incident",
+    )
+    assert receipt["status"] == "CANDIDATE_VERIFIED_REQUIRES_PROMOTION_APPROVAL"
+    assert receipt["old_commit"] == head and receipt["new_commit"] != head
+    assert critical_fingerprints(primary, immutable=False) == before
+    assert manager.verify(previous["backup_id"]) == previous
+    with connect(Path(receipt["candidate"])) as db:
+        assert db.execute("SELECT description FROM product_localizations WHERE language='zh'").fetchone()[0] == "中文描述"
+    assert receipt["projection"]["status"] == "ISOLATED_PROJECTIONS_VERIFIED"
+
+    snapshot.parent.rename(snapshot.parent.with_name("unavailable"))
+    incident_staging = BatchStagingManager(Path(receipt["independent_archive"]) / "batches")
+    replay = BatchRecovery(restore, incident_staging).restore_and_replay("replayed-incident.sqlite3")
+    assert replay["latest_commit_id"] == receipt["new_commit"]

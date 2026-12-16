@@ -101,6 +101,16 @@ def run_detail_retry(cfg: dict[str, Any], parent_run_id: str) -> dict:
     all_plans = _plans(parent)
     completed_before = _completed_skus(parent)
     pending = [plan for plan in all_plans if plan["sku"] not in completed_before]
+    from ..operations.file_pipeline import enabled, read_current
+    if enabled(cfg):
+        _, sealed, proof = read_current(cfg)
+        if sealed != parent or proof["run_id"] != parent_run_id:
+            raise ValueError("FILE_RETRY_NOT_CURRENT")
+        if not pending:
+            return {"status": "ALREADY_COMPLETE", "run_id": parent_run_id, "planned": len(all_plans),
+                    "pending": 0, "network": False}
+        if not {"product_updates.csv", "listing_products.csv", "detail_fetch.jsonl"} <= set(proof["snapshot_files"]):
+            raise ValueError("FILE_DETAIL_RETRY_EVIDENCE_UNSEALED")
     started = madrid_now()
     retry_id = f"detail-retry_{started.strftime('%Y%m%d_%H%M%S')}"
     retry_dir = parent / "detail_retries" / retry_id
@@ -174,9 +184,12 @@ def apply_detail_retry(cfg: dict[str, Any], parent_run_id: str) -> dict:
     from ..database.integration import database_path, regenerate_compatibility_exports, storage_mode
     if storage_mode(cfg) == "SQLITE_PRIMARY":
         from ..database.production import apply_detail_corrections
+        from ..operations.batch_staging import managed_recovery_receipt, staging_from_config
+        db_path = database_path(cfg)
+        managed_recovery_receipt(cfg, db_path)
         result = apply_detail_corrections(
-            database_path(cfg), parent_run_id=parent_run_id, details_by_sku=completed, mode="APPLY",
-            source_run_date=str(parent_report.get("run_date") or ""),
+            db_path, parent_run_id=parent_run_id, details_by_sku=completed, mode="APPLY",
+            source_run_date=str(parent_report.get("run_date") or ""), staging=staging_from_config(cfg, db_path),
         )
         # Excel/CSV are compatibility projections only.  Rebuild them from
         # the corrected PRIMARY facts; never route Detail through the legacy
@@ -255,9 +268,12 @@ def backfill_missing_details(cfg: dict[str, Any], source_run_id: str) -> dict:
     from ..database.integration import database_path, regenerate_compatibility_exports, storage_mode
     if storage_mode(cfg) == "SQLITE_PRIMARY":
         from ..database.production import apply_detail_corrections
+        from ..operations.batch_staging import managed_recovery_receipt, staging_from_config
+        db_path = database_path(cfg)
+        managed_recovery_receipt(cfg, db_path)
         result = apply_detail_corrections(
-            database_path(cfg), parent_run_id=source_run_id, details_by_sku=completed, mode="BACKFILL",
-            source_run_date=str(source_report.get("run_date") or ""),
+            db_path, parent_run_id=source_run_id, details_by_sku=completed, mode="BACKFILL",
+            source_run_date=str(source_report.get("run_date") or ""), staging=staging_from_config(cfg, db_path),
         )
         result["compatibility_projection"] = regenerate_compatibility_exports(cfg, result["commit_id"])
         return result

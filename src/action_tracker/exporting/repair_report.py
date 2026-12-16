@@ -389,6 +389,17 @@ def _token_equivalence_allows(rule_id: str, evidence: Mapping[str, Any], source:
         return True
     if token and token_is_preserved(token, target):
         return True
+    if (token_type == "TECH" and token.casefold() == "mano"
+            and rule_id in {"PROTECTED_TOKEN_MISSING", "PROTECTED_TOKEN_CHANGED"}):
+        # In the mounting attribute this phrase means handheld. MANO in
+        # another attribute can still be a model and must remain protected.
+        remaining = re.sub(
+            r"(?:^|[;；\r\n])\s*Tipo de fijaci[oó]n para el micr[oó]fono\s*[:：]\s*"
+            r"micr[oó]fono de mano(?=\s*(?:[;；\r\n]|$))", "", source, flags=re.I,
+        )
+        if (remaining != source and not re.search(r"\bmano\b", remaining, re.I)
+                and re.search(r"(?:^|[;；\r\n])\s*麦克风固定方式\s*[:：]\s*手持式(?=\s*(?:[;；\r\n]|$))", target)):
+            return True
     # Unit/standard labels can touch their numeric value. Keep that value
     # bound to the SAME field; GB must not match Gb, GByte models or 32GBX.
     if token in {'GB', 'MB', 'TB'}:
@@ -593,6 +604,7 @@ def audit_repaired_rows(
     }
     findings: list[dict[str, Any]] = []
     reviewed_brand_exceptions: list[dict[str, Any]] = []
+    reviewed_enums = []
     approved_tokens = {str(token).strip() for token in (allowed_tokens or set()) if str(token).strip()}
     translated_aliases = {
         "mdf": ("中密度纤维板", "纤维板"), "usb": ("USB", "通用串行总线"),
@@ -729,6 +741,14 @@ def audit_repaired_rows(
             if finding.rule_id == "NUMERIC_ADDED":
                 if _numeric_addition_explained(source_text, target_text, finding.evidence, all_source_text):
                     continue
+            if (finding.rule_id == "SOURCE_DETAILS_TYPED_VALUE_INVALID" and target == "details_zh"
+                    and finding.evidence.get("source_key") == "Sustancia" and finding.evidence.get("source_value") in {"Válido", "Válido, Lavado", "Válido, Loción"}
+                    and source.get("reviewed_invalid_state") and ("Sustancia: " + finding.evidence["source_value"]) in source_text.split("; ")):
+                from .difference_whitelist import value_hash
+                item = source["reviewed_invalid_state"]
+                if item["sku"] == sku and value_hash(source_text) == item["source"] and value_hash(target_text) == item["display"]:
+                    reviewed_enums.append({"sku":sku,"field":target,"code":finding.rule_id,"evidence":finding.evidence})
+                    continue
             if finding.rule_id == "SPANISH_RESIDUAL":
                 source_allowed = {
                     token for token in approved_tokens
@@ -747,6 +767,9 @@ def audit_repaired_rows(
                 # allowed only when it is present in both source and target.
                 source_allowed.update(_units(source_text) & _units(target_text))
                 residual_text = target_text
+                for label, scoped in (("Turbo Fire", "name_zh"), ("Safe-Cut", "desc_zh")):
+                    if target == scoped and label.casefold() in source_text.casefold():
+                        residual_text = re.sub(r"(?<![A-Za-z])" + re.escape(label) + r"(?![A-Za-z])", "", residual_text, flags=re.I)
                 # These two markers are deliberately retained as provenance
                 # for malformed official source keys.  Their Spanish spelling
                 # is not a product-language residual.
@@ -801,4 +824,5 @@ def audit_repaired_rows(
         "release_ready": not p0_findings and not affected_fields and field_pass_rate >= min_field_pass_rate,
         "findings": findings,
         "reviewed_title_brand_exceptions": reviewed_brand_exceptions,
+        "reviewed_source_enums": reviewed_enums,
     }

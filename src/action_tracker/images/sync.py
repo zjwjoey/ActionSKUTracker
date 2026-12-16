@@ -58,7 +58,9 @@ class ImageSyncService:
                 counts["missing_source_url_count"] += 1
                 continue
             target = self.asset_root / sku / "master.png"
-            if previous and previous.source_image_url == url and target.exists() and _master_reusable(target, previous.master_hash):
+            if (previous and previous.source_image_url == url and
+                    ((previous.master_image_path==str(target) and target.exists() and _master_reusable(target, previous.master_hash))
+                     or _bound_original(row,previous))):
                 if not previous.first_downloaded_at and previous.last_downloaded_at:
                     previous.first_downloaded_at = previous.last_downloaded_at
                 previous.last_checked_at = datetime.now(timezone.utc).isoformat()
@@ -184,6 +186,8 @@ class ImageSyncService:
         for attempt in range(self.max_retries + 1):
             try:
                 return self.downloader(url, self.timeout_seconds)
+            except PermissionError:
+                raise
             except Exception as exc:
                 last = exc
                 if attempt < self.max_retries:
@@ -225,6 +229,26 @@ def _validate_master(path: Path) -> bool:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _bound_original(row, previous):
+    """An imported original is never treated as a newly normalized PNG."""
+    if (not previous.available or previous.master_format!="WEBP" or not previous.source_hash
+            or previous.source_hash!=previous.master_hash
+            or row.get("_verified_original")!=(previous.master_image_path,previous.master_hash)):
+        return False
+    path=Path(previous.master_image_path)
+    if path.name!=f"{previous.sku}.webp" or path.resolve()!=path or not path.is_file():
+        return False
+    try:
+        if _sha256(path)!=previous.source_hash:
+            return False
+        with Image.open(path) as source:
+            source.load()
+            return (source.format=="WEBP" and source.size==(int(previous.source_width),int(previous.source_height))
+                    and ("A" not in source.getbands() or source.getextrema()[-1][1]>0))
+    except (OSError,ValueError,TypeError):
+        return False
 
 
 def _master_reusable(path: Path, expected_hash: str) -> bool:

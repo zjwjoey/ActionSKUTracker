@@ -71,3 +71,56 @@ def test_delegated_freshness_restore_requires_matching_current_source(tmp_path):
         db.execute("UPDATE product_localizations SET name='Otro' WHERE language='es'")
     with pytest.raises(PermissionError, match="CURRENT_SOURCE"):
         registry.restore_unit_freshness_delegated(revision, actor=CURRENT_ACTOR, grant=grant)
+
+
+@pytest.mark.parametrize("approval_kind", ["current", "historical"])
+def test_delegated_recovery_escrows_evidence_and_keeps_original_scope(tmp_path, monkeypatch, approval_kind):
+    from datetime import date, datetime, timedelta, timezone
+    from pathlib import Path
+
+    from action_tracker.database.storage_ledger import initialize_storage_ledger
+    from action_tracker.localization import delegated_approval
+    from action_tracker.operations.backup_manager import BackupManager
+    from action_tracker.operations.backup_restore import BackupRestoreManager
+    from action_tracker.operations.batch_recovery import BatchRecovery
+    from action_tracker.operations.batch_staging import BatchStagingManager
+
+    prepare = current_fixture if approval_kind == "current" else fixture
+    path, registry, head, revision, grant = prepare(tmp_path)
+    grant_actor = grant["actor"]
+    with connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        initialize_storage_ledger(db)
+    manager = BackupManager(path, tmp_path / "archive", reserve_bytes=0)
+    manager.run(date(2026, 12, 8))
+    staging = BatchStagingManager(manager.root / "batches")
+    registry.approve_revision_delegated(revision, actor=grant_actor, grant=grant)
+    staged = KnowledgeStore(path, role="PRIMARY").stage_approved_registry_patches(
+        expected_base_commit_id=head, actor=grant_actor, revision_ids=[revision], delegated_approval=grant,
+    )
+    result = apply_approved_localization_patches(
+        path, patch_ids=staged["patch_ids"], expected_base_commit_id=head,
+        actor="service:current-localization-apply", delegated_approval=grant,
+        run_id="approved-delegated", staging=staging,
+    )
+
+    proof = Path(grant["reviews"][revision]["evidence_ref"])
+    proof.rename(proof.with_suffix(".offline"))
+    path.rename(path.with_suffix(".offline"))
+    recovery = BatchRecovery(BackupRestoreManager(manager, tmp_path / "recovery"), staging)
+    replay = recovery.restore_and_replay("delegate-candidate.sqlite3")
+    assert replay["latest_commit_id"] == result["commit_id"]
+    with connect(Path(replay["target"])) as db:
+        assert db.execute("SELECT name FROM product_localizations WHERE language='zh'").fetchone()[0] == "商品"
+        assert db.execute("SELECT approved_by FROM localization_fields WHERE field_name='name' "
+                          "AND language='zh'").fetchone()[0] == grant_actor
+
+    class ExpiredClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(grant["expires_at"]).astimezone(tz or timezone.utc) + timedelta(seconds=1)
+
+    monkeypatch.setattr(delegated_approval, "datetime", ExpiredClock)
+    with pytest.raises(PermissionError, match="DELEGATION_EXPIRED_OR_INVALID"):
+        recovery.restore_and_replay("expired-candidate.sqlite3")
+    assert not (tmp_path / "recovery" / "expired-candidate.projections").exists()

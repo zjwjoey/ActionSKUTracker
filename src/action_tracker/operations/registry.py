@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -42,10 +43,18 @@ def record_registry_status(cfg: Mapping[str, Any], *, source_run_id: str, fact_c
 
 
 def committed_registry_records(cfg: Mapping[str, Any], *, source_run_id: str,
-                               fact_commit_id: str, business_date: str) -> list[dict[str, Any]]:
+                               fact_commit_id: str, business_date: str,
+                               transaction: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
     """Use frozen committed facts and refuse a retry against changed CURRENT."""
     path = database_path(cfg)
-    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as db:
+    if transaction is not None:
+        if not transaction.in_transaction:
+            raise ValueError('REGISTRY_ACTIVE_TRANSACTION_REQUIRED')
+        main = next((row[2] for row in transaction.execute('PRAGMA database_list') if row[1] == 'main'), '')
+        if not main or Path(main).resolve() != path.resolve():
+            raise ValueError('REGISTRY_TRANSACTION_DATABASE_MISMATCH')
+    with (nullcontext(transaction) if transaction is not None else
+          sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         row = db.execute('SELECT r.run_date,r.qa_state,r.dry_run,b.status FROM commit_batches b JOIN runs r ON r.run_id=b.run_id WHERE b.commit_id=? AND b.run_id=?',
                          (fact_commit_id, source_run_id)).fetchone()
         evidence_row = db.execute('SELECT evidence_json FROM run_evidence WHERE run_id=?', (source_run_id,)).fetchone()
@@ -88,9 +97,26 @@ def committed_registry_records(cfg: Mapping[str, Any], *, source_run_id: str,
             for sku, field, value in db.execute('SELECT official_sku,field_name,normalized_value FROM source_fact_versions WHERE run_id=?' + bounded, args):
                 if field in fields:
                     frozen.setdefault(str(sku), {'sku': str(sku)})[fields[field]] = value
-    repository = ProductionRepository(path)
-    current = (repository.load_localization_source_records(selected_skus, include_non_current=True)
-               if partial or historical else repository.load_current_export_records())
+    if transaction is not None:
+        from ..database.repository import _localization_source_values
+        if partial or historical:
+            where = 'p.official_sku IN (SELECT value FROM json_each(?))'
+            params = (json.dumps(selected_skus),)
+        else:
+            where, params = "p.status='CURRENT'", ()
+        rows = transaction.execute(f'''SELECT p.canonical_id,p.official_sku,p.name_es,
+            es.name,es.cat1,es.cat2,es.spec,es.description,es.details,
+            p.product_url,p.image_url,p.status FROM products p
+            LEFT JOIN product_localizations es ON es.official_sku=p.official_sku AND es.language='es'
+            WHERE {where} ORDER BY p.official_sku''', params).fetchall()
+        current = [{'canonical_id': row[0], 'sku': row[1],
+                    **_localization_source_values(row[2], row[3:9]),
+                    'product_url': row[9], 'image_url': row[10], 'status': row[11]}
+                   for row in rows]
+    else:
+        repository = ProductionRepository(path)
+        current = (repository.load_localization_source_records(selected_skus, include_non_current=True)
+                   if partial or historical else repository.load_current_export_records())
     current_by_sku = {str(r['sku']): r for r in current}
     if historical:
         from ..data_quality.historical.variance import typed_hash
@@ -137,6 +163,35 @@ def committed_registry_records(cfg: Mapping[str, Any], *, source_run_id: str,
     return list(current_by_sku.values())
 
 
+def committed_atomic_registry_status(cfg: Mapping[str, Any], *, source_run_id: str,
+                                     fact_commit_id: str, business_date: str) -> dict[str, Any]:
+    """Recover Registry status from the same transaction as the exact daily commit."""
+    from .batch_staging import staging_from_config
+    from .storage_foundation import StorageError, read_database
+
+    path = database_path(cfg)
+    staging = staging_from_config(cfg, path)
+    if staging is None:
+        raise StorageError("REGISTRY_ATOMIC_STAGING_REQUIRED")
+    batch = staging.read(source_run_id)
+    payload = json.loads((batch.directory / "payload.json").read_text(encoding="utf8"))
+    bundle = payload.get("bundle") or {}
+    if (batch.source_type != "COMMIT_BUNDLE" or payload.get("recovery_format") not in {4, 5}
+            or bundle.get("run_id") != source_run_id or bundle.get("observation_date") != business_date):
+        raise StorageError("REGISTRY_ATOMIC_DAILY_EVIDENCE_INVALID")
+    with read_database(path) as db:
+        receipt = batch.write_receipt(db, commit_id=fact_commit_id)
+        source_versions = db.execute(
+            "SELECT COUNT(*) FROM translation_source_versions WHERE source_run_id=?", (source_run_id,),
+        ).fetchone()[0]
+        queue_rows = db.execute(
+            "SELECT COUNT(*) FROM translation_queue WHERE run_id=?", (source_run_id,),
+        ).fetchone()[0]
+    return {"status": "SUCCESS", "source_versions": source_versions, "queue_rows": queue_rows,
+            "atomic_registry_commit": True, "commit_sequence": receipt["commit_sequence"],
+            "production_writes": False}
+
+
 def _retry_registry_unlocked(cfg: Mapping[str, Any], *, source_run_id: str, fact_commit_id: str,
                              business_date: str) -> dict[str, Any]:
     """Internal Operations adapter: caller already owns daily-run.lock."""
@@ -151,17 +206,25 @@ def _retry_registry_unlocked(cfg: Mapping[str, Any], *, source_run_id: str, fact
     if prior.get('status') not in {'FAILED', 'PENDING'}:
         raise ValueError('REGISTRY_RETRY_ONLY_FAILED_RUN')
     try:
-        expected_head = latest_commit_id(database_path(cfg))
-        records = committed_registry_records(cfg, source_run_id=source_run_id, fact_commit_id=fact_commit_id, business_date=business_date)
-        if latest_commit_id(database_path(cfg)) != expected_head:
-            raise ValueError('BASELINE_CHANGED_BEFORE_REGISTRY_RETRY')
-        from ..localization.registry.repository import LocalizationRegistry
-        registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
-        try:
-            result = registry.ingest_records(records, source_run_id=source_run_id, observed_at=business_date)
-        finally:
-            registry.close()
-        result = {**result, 'status': 'SUCCESS'}
+        exact = (cfg.get("sqlite_backup_v1") or {}).get("exact_daily_replay", False)
+        if type(exact) is not bool:
+            raise ValueError("EXACT_DAILY_REPLAY_POLICY_INVALID")
+        if exact:
+            result = committed_atomic_registry_status(cfg, source_run_id=source_run_id,
+                fact_commit_id=fact_commit_id, business_date=business_date)
+        else:
+            expected_head = latest_commit_id(database_path(cfg))
+            records = committed_registry_records(cfg, source_run_id=source_run_id,
+                fact_commit_id=fact_commit_id, business_date=business_date)
+            if latest_commit_id(database_path(cfg)) != expected_head:
+                raise ValueError('BASELINE_CHANGED_BEFORE_REGISTRY_RETRY')
+            from ..localization.registry.repository import LocalizationRegistry
+            registry = LocalizationRegistry(database_path(cfg), role='PRIMARY')
+            try:
+                result = registry.ingest_records(records, source_run_id=source_run_id, observed_at=business_date)
+            finally:
+                registry.close()
+            result = {**result, 'status': 'SUCCESS'}
     except Exception as exc:
         result = {'status': 'FAILED', 'error': f'{type(exc).__name__}:{exc}'}
     return record_registry_status(cfg, source_run_id=source_run_id, fact_commit_id=fact_commit_id,

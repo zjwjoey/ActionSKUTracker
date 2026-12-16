@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .dictionary_resolver import RecordResolution, resolve_record
+from .dictionary_resolver import RecordResolution, resolve_batch
 from .exporting.service import ExportValidationError, resolve_formal_source
 from .exporting.profiles import load_profile
 from .exporting.dictionary_join import load_dictionary_context
@@ -18,7 +18,7 @@ def dictionary_coverage(cfg: dict[str, Any], *, export_date: str | None = None, 
     date = export_date or _date_from_run(cfg, run_id)
     source = resolve_formal_source(cfg, export_date=date, requested_run_id=run_id, profile=profile)
     context = load_dictionary_context(cfg)
-    resolutions = [resolve_record(dict(record), context) for record in source.records]
+    resolutions = resolve_batch(source.records, context)
     report = _build_report(resolutions, source, date, context.content_hash)
     report_dir = Path(cfg["paths"]["dictionary"]) / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -88,6 +88,9 @@ def _reason_counts(resolutions: list[RecordResolution]) -> dict[str, int]:
 
 
 def _date_from_run(cfg: dict[str, Any], run_id: str | None) -> str:
+    from .operations.file_pipeline import enabled, read_current
+    if enabled(cfg):
+        return read_current(cfg)[2]["date"]
     if run_id:
         matches = list(Path(cfg["paths"]["snapshots"]).glob(f"*/{run_id}/run_report.json"))
         if len(matches) != 1:
