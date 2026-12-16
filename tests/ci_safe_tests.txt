@@ -304,3 +304,4 @@ tests/test_lite_candidate.py
 tests/test_lite_integration.py
 tests/test_colour_catcher_form_qa.py
 tests/test_file_semantic_review.py
+tests/test_availability_warning.py
