@@ -1824,6 +1824,19 @@ _CONTEXTUAL_TERMS = {('2576383', 'name', 'MMMAX', 'SERIES'): 'f42cb3579bd395f769
  ('3223910', 'name', '88', 'SERIES'): 'f7cd6b73df8207d3ab501ff7c93429f2ca751d35ddc05c6230b9fcf867ebf4f9'}
 
 
+# Exact reviewed senses: non-slip pads, elastic strap, bamboo viscose,
+# anti-fog cloth, hair ties and candlelight. The same binding also protects
+# the shoe-size list and the XSHOT brand / Turbo Fire model distinction.
+_CONTEXTUAL_TERMS.update({('2559200', 'details', 'Talla de calzado', 'SHOE_RANGES'): '6c09e170337e708ed6356d22533b8e51661b25e74004e746b2d77ab56d33f561',
+ ('2564066', 'description', 'gomas', '橡皮筋'): '7c0b797a36ea83cf426393cd6e4be23faedb86ae1609f04362ae2bef7673a0f0',
+ ('2579949', 'description', 'paño', '清洁布'): '96759e2c391061ac8dbd2c30d59b57b973d49f92d951af5f3fbf4b490ca88313',
+ ('3200420', 'description', 'bambú', '竹制'): 'a563c3800b58ba628a073f6ffe5bb1532fd83a0e7f7f65ba7876e1542865f052',
+ ('3215621', 'description', 'gomas', '橡皮筋'): '17af58c7c4c36baf8449e69d27ad97b231df4a40962c8e4fa5f6a58c46443f7f',
+ ('3216195', 'description', 'iluminación', '照明灯'): '938d423022ad572e5326c709bfd7bc951a844db90f1d1ad7d3961e186e21cc97',
+ ('3221888', 'description', 'goma', '橡胶'): '4a32a3da79d177d948e6d5ec2315c21a78afc42a600c44bde24bb6eb731603f7',
+ ('3225710', 'name', 'XSHOT', 'Turbo Fire'): 'aee15491044194028818beaf9e5f3966de4d1ab9aa5774bf5e680b8cc4442e67'})
+
+
 def _contextual_term(source, field, term, expected, target):
     digest = _CONTEXTUAL_TERMS.get((source.sku, field, term, expected))
     if not digest:
@@ -1942,6 +1955,10 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                            if field_name in {"description", "details"} else target)
         if field_name == "details":
             residual_target = mask_verified_detail_source_notes(source_text, residual_target)
+        reviewed_turbo = (field_name == "name" and "Turbo Fire" in target
+                          and _contextual_term(source, field_name, "XSHOT", "Turbo Fire", target))
+        if reviewed_turbo:
+            residual_target = residual_target.removeprefix("Turbo Fire")
         if has_ordinary_spanish(residual_target, allowed_tokens=allowed_display_tokens):
             findings.append(QAFinding("SPANISH_RESIDUAL", "ERROR", field_name, {"value": target}, source=source_text, target=target, blocking=True))
         # Technical/numeric guards cannot detect an omitted ordinary product
@@ -2080,6 +2097,11 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                     blocking=True,
                 ))
         source_numbers, target_numbers = _numbers(source_text), _numbers(target)
+        if field_name == "details" and _contextual_term(
+                source, field_name, "Talla de calzado", "SHOE_RANGES", target):
+            # Commas between ranges separate sizes, not decimal fractions.
+            source_numbers = _numbers(source_text.replace(
+                "23-25,26-28,29-31,32-34", "23-25、26-28、29-31、32-34"))
         # Ordinary translations cannot import quantities from other fields.
         # Preserve the established canonical-spec relocation contract only
         # for spec; independent source numbers avoid joined thousands groups.
@@ -2182,6 +2204,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
             if actual_count < expected_count:
                 if kind == "TECH" and _is_ordinary_spanish_uppercase_token(source_text, value):
                     continue
+                if reviewed_turbo and kind == "TECH" and value == "XSHOT":
+                    continue
                 if kind == "TECH" and _is_omittable_display_brand_tech(source_text, value, target, semantic_facts=semantic_facts, field_name=field_name):
                     continue
                 if kind == "TECH" and (mdf_material_preserved and value.casefold() == "mdf"
@@ -2206,6 +2230,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
         for value, kind in zip(protected.tokens, protected.token_types):
             if kind in {"URL", "SKU", "EAN", "MODEL", "TECH", "CERTIFICATION", "CAPACITY", "BATTERY_CAPACITY", "POWER", "VOLTAGE"}:
                 if kind == "TECH" and _is_ordinary_spanish_uppercase_token(source_text, value):
+                    continue
+                if reviewed_turbo and kind == "TECH" and value == "XSHOT":
                     continue
                 if kind == "TECH" and _is_omittable_display_brand_tech(source_text, value, target, semantic_facts=semantic_facts, field_name=field_name):
                     continue
