@@ -19,6 +19,7 @@ from ..localization.engine import LocalizationEngine
 from ..localization.knowledge import KnowledgeLoader
 from ..localization.product_family import build_translation_context
 from ..localization.qa import guard_translation
+from ..localization.research_qa import registry as research_registry
 from ..localization.release_gate import CURRENT_FRESHNESS
 from ..services.hashing import localization_field_source_hash, localization_source_hash
 from ..services.listing_evidence import file_committed_listing_baseline
@@ -260,6 +261,10 @@ def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id,
         if (source_key in damage or source_key.replace("_es", "_es_raw") in damage) and not recovered:
             raise ValueError(f"FILE_LOCALIZATION_SOURCE_DAMAGE:{sku}:{field}")
         qa = field_qa(engine, row, field, target)
+        # A research display acknowledgement is never write permission.
+        registered = research_registry().get((sku, field), {})
+        if registered.get("kind") in {"CONFLICT", "INSUFFICIENT", "SOURCE_ENUM"}:
+            raise ValueError(f"FILE_LOCALIZATION_SOURCE_REVIEW_REQUIRED:{sku}:{field}")
         if not qa["overall_ready"]:
             codes = [item.get("code") or item["rule_id"] for item in (*qa["findings"], *qa["canonical_findings"])]
             raise ValueError(f"FILE_LOCALIZATION_QA_BLOCKED:{sku}:{field}:{','.join(codes)}")
@@ -273,6 +278,8 @@ def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id,
                                      "approval_sha256": digest, "approved_by": approval["approved_by"],
                                      "applied_commit_id": revision_id, "source": "CODEX_SOURCE_REVIEW",
                                      "approval_mode": approval["approval_mode"], "policy_version": POLICY_VERSION}
+        if qa.get("research_notes"):
+            entry["fields"][field]["research_notes"] = qa["research_notes"]
         if not human:
             entry["fields"][field]["semantic_review"] = edit["semantic_review"]
         if edit.get("source_recovery"):

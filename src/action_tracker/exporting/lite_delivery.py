@@ -101,4 +101,8 @@ def project(cfg, records, originals):
                     or len([x for x in r["details_es"].split("; ") if x in {"Sustancia: Válido", "Sustancia: Válido, Lavado", "Sustancia: Válido, Loción"}]) != 1):
                 raise ValueError("DELIVERY_ENUM_RECHECK")
             r["reviewed_invalid_state"] = item
+    # Existing approvals and display reviews remain mandatory. Never copy
+    # text, change a price or create provenance from a research decision.
+    from ..localization.research_qa import check_delivery
+    check_delivery(keyed)
     return records

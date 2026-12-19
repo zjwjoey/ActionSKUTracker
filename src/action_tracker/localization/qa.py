@@ -2309,4 +2309,9 @@ def guard_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
         result["canonical_findings"] = canonical.get("findings", [])
         result["canonical"] = canonical
         result["overall_ready"] = not findings and canonical.get("status") in {"PASS", "NOT_REQUIRED"}
+    if production and len(requested_fields) == 1 and context is not None:
+        from .research_qa import resolve
+        field = requested_fields[0]
+        return resolve(result, source, field, fields.get(field), lambda src: audit_translation(
+            src, fields, requested_fields, terminology=terminology, semantic_facts=semantic_facts))
     return result
