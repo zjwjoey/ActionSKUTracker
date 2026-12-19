@@ -86,6 +86,11 @@ def verified_historical_skus(db, catalog):
     return result
 
 
+def _unchanged_off_list_approval(sku, approvals, inherited):
+    return (sku in inherited and sku in approvals
+            and json.dumps(approvals[sku], sort_keys=True) == json.dumps(inherited[sku], sort_keys=True))
+
+
 def proxy_risk_issues(cfg, generation, manifest):
     """Check already-applied proxy changes against the sealed daily baseline at release."""
     from ..excel.reader import load_current
@@ -109,8 +114,16 @@ def proxy_risk_issues(cfg, generation, manifest):
     if proof["snapshot_files"] != manifest["snapshot_files"]:
         raise ValueError("FILE_LOCALIZATION_DAILY_EVIDENCE_CHANGED")
     original = load_current(master_source(base, proof))
+    inherited = (_json(base / _APPROVALS_FILE)["records"]
+                 if _APPROVALS_FILE in proof["files"] else {})
     issues = []
     for sku, field, entry in changes:
+        if sku not in original:
+            # Daily ledgers retain history. No off-list record can be added or
+            # edited by a translation revision, even when its SKU is absent.
+            if not _unchanged_off_list_approval(sku, approvals, inherited):
+                issues.append(f"OFF_LIST_APPROVAL_CHANGED:{sku}:{field}")
+            continue
         reason = owner_review_reason(field, original[sku].get(CANONICAL_TO_ZH[field]), entry["target"])
         if reason or "semantic_review" in entry:
             if not semantic_review_matches(entry.get("semantic_review"), original[sku], sku, field,
