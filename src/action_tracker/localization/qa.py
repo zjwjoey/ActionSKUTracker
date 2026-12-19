@@ -1777,6 +1777,46 @@ def _detail_care_findings(source_text, target):
     return []
 
 
+# Exact reviewed alternatives for accessory lighting, colour catcher form and WC cleaner.
+# Both sides must match. Never accept new quantities, negation or another product by analogy.
+_REVIEWED_CONTEXT_PAIRS = {('3225706', 'details', 'paño', '清洁布'): ('Toallitas antitransferencia K2r Colour Catcher Keep It White',
+                                         'Apto para tipo de aparato: Lavadora; Apto para tipo de colada: Lavado a '
+                                         'máquina; Apto para tipo de colada a color: Colada blanca; Cantidad: 18 '
+                                         'unidades; Función: Retención del color; Función de limpieza: No; Sustancia: '
+                                         'Paño; Tipo de cuidado del color – Colada: PREVENCIÓN DE LA PÉRDIDA DE COLOR; '
+                                         'Uso previsto: Lavadora; Número del artículo: 3225706',
+                                         '适用设备类型：洗衣机；适用洗涤类型：机洗；适用衣物颜色：白色衣物；数量：18件；功能：保持衣物颜色；清洁功能：否；形态：布片；衣物护色类型：防止褪色；用途：洗衣机；商品编号：3225706'),
+ ('3225992', 'description', 'goma', '橡胶'): ('Accesorios para el pelo con iluminación led',
+                                            'Lazo para el pelo y coletero\n'
+                                            'Con luz led\n'
+                                            'Puedes elegir entre Stitch, Kuromi, Frozen y las Princesas de Disney\n'
+                                            'Haz que tu peinado sea aún más festivo con este lazo y goma para el pelo '
+                                            'con iluminación led. Las luces integradas también parpadean para crear un '
+                                            'efecto llamativo. Disponible en varios modelos.',
+                                            '含发用蝴蝶结和发圈，配 LED 灯。有史迪奇、酷洛米、《冰雪奇缘》和迪士尼公主等款式。带 LED '
+                                            '灯的蝴蝶结和发圈为造型增添节日气氛，内置的灯还会闪烁，效果醒目。多款可选。'),
+ ('3225992', 'name', 'iluminación', '照明灯'): ('Accesorios para el pelo con iluminación led',
+                                             'Accesorios para el pelo con iluminación led',
+                                             'LED发光发饰'),
+ ('3228890', 'details', 'detergente', '洗洁精'): ('Pastillas para el inodoro Nicols Aroma Vibes',
+                                               'Cantidad: 2 unidades; Contenido: 96 g; Función de limpieza: Sí; Olor: '
+                                               'Flores; Sustancia: Bloque; Tipo de detergente de limpieza de WC: '
+                                               'Producto para la limpieza / refrescante de WC; Número del artículo: '
+                                               '3228890',
+                                               '数量：2件；含量：96 '
+                                               'g；清洁功能：是；气味：花香；形态：块；马桶（WC）清洁剂类型：马桶（WC）清洁/清新产品；商品编号：3228890')}
+
+# "goma para el pelo" denotes the hair tie, with no assertion of rubber content.
+_REVIEWED_CONTEXT_PAIRS["3225992", "description", "iluminación", "照明灯"] = _REVIEWED_CONTEXT_PAIRS[
+    "3225992", "description", "goma", "橡胶"
+]
+
+
+def _reviewed_context_pair(source, field, term, canonical, original, translated):
+    pair = _REVIEWED_CONTEXT_PAIRS.get((source.sku, field, term.casefold(), canonical))
+    return pair is not None and pair == (source.name_es, original, translated)
+
+
 def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_fields: tuple[str, ...], *, terminology: tuple[Mapping[str, Any], ...] = (), semantic_facts: tuple[Any, ...] = (), allow_spec_relocation: bool = True) -> tuple[QAFinding, ...]:
     findings: list[QAFinding] = []
     for field_name in requested_fields:
@@ -2000,6 +2040,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                         r"(?:不是|并非|不属于|不采用|没有|非)\s*" + re.escape(alias),
                         "", affirmative_target, flags=re.I)
                 represented = any(alias.casefold() in affirmative_target.casefold() for alias in aliases)
+            if not represented and fact_type in {"PRODUCT_TYPE", "MATERIAL"}:
+                represented = _reviewed_context_pair(source, field_name, source_term, canonical, source_text, target)
             if _source_term_present(source_text, source_term) and not represented:
                 findings.append(QAFinding(
                     "SEMANTIC_FACT_DROPPED", "ERROR", field_name,

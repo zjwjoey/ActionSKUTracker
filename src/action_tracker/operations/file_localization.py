@@ -154,6 +154,25 @@ def apply_file_localization(cfg: dict, *, run_id: str, approval_path: Path, appr
         lock.release()
 
 
+def _verified_category_recovery(edit: dict, row: dict, observed: dict) -> bool:
+    """Historical 3220067 category loss. Require a single sealed Spanish listing category."""
+    proof = edit.get("source_recovery")
+    if not isinstance(proof, dict) or edit.get("field") != "cat1":
+        return False
+    return (
+        edit.get("sku") == row.get("sku") == observed.get("sku") == "3220067"
+        and proof.get("kind") == "COMMITTED_OFFICIAL_LISTING_CATEGORY"
+        and observed.get("_listing_evidence_confidence") == "COMMITTED_HASH_BOUND"
+        and observed.get("_listing_evidence_hash") == proof.get("listing_evidence_hash")
+        == "bd00074187be00aa9d7ad69e0bf1d1ee3135a249f8ac8f0c7b7adface3739354"
+        and observed.get("_canonical_confirmation_pending") == []
+        and observed.get("_listing_categories") == ["Hobby"]
+        and row.get("cat1_es") == observed.get("cat1_es") == proof.get("source_value") == "Hobby"
+        and row.get("product_url") == observed.get("product_url") == proof.get("official_url")
+        == "https://www.action.com/es-es/p/3220067/megaalbum-de-pegatinas/"
+    )
+
+
 def _verified_spec_recovery(edit: dict, row: dict, observed: dict) -> bool:
     """Resolve historical evidence damage only from the same committed official card."""
     proof = edit.get("source_recovery")
@@ -234,7 +253,8 @@ def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id,
             raise ValueError(f"FILE_LOCALIZATION_SEMANTIC_REVIEW_REQUIRED:{sku}:{field}")
         damage = engine.knowledge.get("source_damage_by_sku", {}).get(sku, ())
         source_key = CANONICAL_TO_SOURCE[field]
-        recovered = _verified_spec_recovery(edit, row, listing.get(sku, {}))
+        recovered = (_verified_spec_recovery(edit, row, listing.get(sku, {}))
+                     or _verified_category_recovery(edit, row, listing.get(sku, {})))
         if edit.get("source_recovery") and not recovered:
             raise ValueError(f"FILE_LOCALIZATION_SOURCE_RECOVERY_MISMATCH:{sku}:{field}")
         if (source_key in damage or source_key.replace("_es", "_es_raw") in damage) and not recovered:
