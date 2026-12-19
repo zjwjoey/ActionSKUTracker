@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import hashlib
 import json
 from collections import Counter
 from dataclasses import dataclass
@@ -1812,6 +1813,26 @@ _REVIEWED_CONTEXT_PAIRS["3225992", "description", "iluminación", "照明灯"] =
 ]
 
 
+# Spanish catalogue review, 2026-12-19. Bind all six facts and the full translation.
+# 3004235 pillow cover and 3213297 boxer fabric use bamboo fibre, not solid bamboo.
+# 3204597 is a colour catcher, not a cleaning rag. MMMAX and 88 Seoul are
+# commercial identifiers in the two reviewed brand-free food titles.
+_CONTEXTUAL_TERMS = {('2576383', 'name', 'MMMAX', 'SERIES'): 'f42cb3579bd395f7690b129914f939a6db1e180fa63111566b16d2f0f8b30482',
+ ('3004235', 'name', 'bambú', '竹制'): '8fc14452e57c2c4de7201e6ea5d27edbded11939e9e3395c9b5adcc958f20fe8',
+ ('3204597', 'details', 'paño', '清洁布'): '0f8fcc3623d945fab0a831b0f62d0c99669ac89d193c954fbe482fc132f21c85',
+ ('3213297', 'description', 'bambú', '竹制'): '44a85e9d7b9c2336509361f89c0d0fc080425b0659002ab843886b53a5dc5a2f',
+ ('3223910', 'name', '88', 'SERIES'): 'f7cd6b73df8207d3ab501ff7c93429f2ca751d35ddc05c6230b9fcf867ebf4f9'}
+
+
+def _contextual_term(source, field, term, expected, target):
+    digest = _CONTEXTUAL_TERMS.get((source.sku, field, term, expected))
+    if not digest:
+        return False
+    facts = [source.name_es, source.cat1_es, source.cat2_es, source.spec_es,
+             source.desc_es, source.details_es, target]
+    return hashlib.sha256(json.dumps(facts, ensure_ascii=False).encode()).hexdigest() == digest
+
+
 def _reviewed_context_pair(source, field, term, canonical, original, translated):
     pair = _REVIEWED_CONTEXT_PAIRS.get((source.sku, field, term.casefold(), canonical))
     return pair is not None and pair == (source.name_es, original, translated)
@@ -2041,7 +2062,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                         "", affirmative_target, flags=re.I)
                 represented = any(alias.casefold() in affirmative_target.casefold() for alias in aliases)
             if not represented and fact_type in {"PRODUCT_TYPE", "MATERIAL"}:
-                represented = _reviewed_context_pair(source, field_name, source_term, canonical, source_text, target)
+                represented = (_reviewed_context_pair(source, field_name, source_term, canonical, source_text, target)
+                               or _contextual_term(source, field_name, source_term, canonical, target))
             if _source_term_present(source_text, source_term) and not represented:
                 findings.append(QAFinding(
                     "SEMANTIC_FACT_DROPPED", "ERROR", field_name,
@@ -2096,6 +2118,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
             dropped["7"] -= 1
             if dropped["7"] <= 0:
                 del dropped["7"]
+        if dropped == {"88": 1} and _contextual_term(source, field_name, "88", "SERIES", target):
+            del dropped["88"]
         # Canonical spec may repeat an official relocated number (40cm plus
         # 40×40cm). Other fields require their own source evidence.
         # Chinese classifiers such as ``一条``/``一天`` are often introduced
@@ -2202,6 +2226,9 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                 if actual_count < expected_count:
                     if kind == "TECH" and (mdf_material_preserved and value.casefold() == "mdf"
                         or _is_allowed_translated_tech_token(source_text, value, target)):
+                        continue
+                    if (kind == "TECH" and value == "MMMAX" and expected_count == 1 and actual_count == 0
+                            and _contextual_term(source, field_name, value, "SERIES", target)):
                         continue
                     if kind == "TECH" and _is_omittable_display_brand_tech(source_text, value, target, semantic_facts=semantic_facts, field_name=field_name):
                         continue
