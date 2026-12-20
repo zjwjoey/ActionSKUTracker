@@ -71,8 +71,10 @@ def resolve(result, source, field, text, audit):
     if not kind or kind not in {"P2", "CONFLICT", "SOURCE_ENUM", "INSUFFICIENT"}:
         return result
     result["research_review"] = {"kind": kind, "reason": reason}
-    # Holds stay in the raw blocking list and cannot authorize a write.
-    if kind in {"INSUFFICIENT", "SOURCE_ENUM"}:
+    # A display acknowledgement never confirms the disputed attribute.
+    if kind == "INSUFFICIENT" and entry.get("research_display_only") is True:
+        result["research_review"]["research_display_only"] = True
+    elif kind in {"INSUFFICIENT", "SOURCE_ENUM"}:
         return result
     result["research_notes"] = [dict(i, blocking=False, severity="INFO",
                                       original_severity=i["severity"], disposition=kind,

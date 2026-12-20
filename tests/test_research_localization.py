@@ -58,3 +58,16 @@ def test_repeat_requires_equivalent_facts():
     changed = replace(src, desc_es=src.desc_es.replace("3", "5", 1))
     assert not policy.resolve(result.copy(), changed, "description", ZH, audit)["overall_ready"]
     assert not guard_translation(SRC, {"spec": "2米"}, ("spec",), production=True)["overall_ready"]
+
+
+def test_display_only_requires_explicit_scope_and_exact_evidence(monkeypatch):
+    result = check(monkeypatch, "INSUFFICIENT")
+    entry = policy.registry()[("sample", "description")]
+    entry["research_display_only"] = True
+    matched = policy.resolve(result.copy(), SRC, "description", ZH, None)
+    assert matched["overall_ready"] and matched["research_review"]["research_display_only"]
+    assert matched["research_notes"][0]["disposition"] == "INSUFFICIENT"
+    for src, value in [(replace(SRC, spec_es="4 m"), ZH), (SRC, "配有4米线缆")]:
+        assert not policy.resolve(result.copy(), src, "description", value, None)["overall_ready"]
+    result["findings"][0]["evidence"] = {"extra": {"4": 1}}
+    assert not policy.resolve(result, SRC, "description", ZH, None)["overall_ready"]
