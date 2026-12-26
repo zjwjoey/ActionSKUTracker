@@ -156,21 +156,28 @@ def apply_file_localization(cfg: dict, *, run_id: str, approval_path: Path, appr
 
 
 def _verified_category_recovery(edit: dict, row: dict, observed: dict) -> bool:
-    """Historical 3220067 category loss. Require a single sealed Spanish listing category."""
+    """Recover only individually reviewed, hash-bound single-category cards."""
     proof = edit.get("source_recovery")
     if not isinstance(proof, dict) or edit.get("field") != "cat1":
         return False
+    pins = {
+        '3220067': ('Hobby', 'https://www.action.com/es-es/p/3220067/megaalbum-de-pegatinas/', 'bd00074187be00aa9d7ad69e0bf1d1ee3135a249f8ac8f0c7b7adface3739354'),
+        '3219431': ('Cuidado personal', 'https://www.action.com/es-es/p/3219431/mascarilla-facial-doble-skin-bliss/', '8362c9bd2f0b0acec1c11df9af16c1e1d114c4e808f6419a0491c8ca02c7fa30'),
+        '3207655': ('Oficina y papelería', 'https://www.action.com/es-es/p/3207655/album-fotografico-con-fundas-insertables/', 'dafd5139b55b720a2076f558c2254758b97d67cb064f90ac7b758de5a398c842'),
+    }
+    sku = edit.get("sku")
+    if not isinstance(sku, str) or sku not in pins:
+        return False
+    category, url, digest = pins[sku]
     return (
-        edit.get("sku") == row.get("sku") == observed.get("sku") == "3220067"
+        sku == row.get("sku") == observed.get("sku")
         and proof.get("kind") == "COMMITTED_OFFICIAL_LISTING_CATEGORY"
         and observed.get("_listing_evidence_confidence") == "COMMITTED_HASH_BOUND"
-        and observed.get("_listing_evidence_hash") == proof.get("listing_evidence_hash")
-        == "bd00074187be00aa9d7ad69e0bf1d1ee3135a249f8ac8f0c7b7adface3739354"
+        and observed.get("_listing_evidence_hash") == proof.get("listing_evidence_hash") == digest
         and observed.get("_canonical_confirmation_pending") == []
-        and observed.get("_listing_categories") == ["Hobby"]
-        and row.get("cat1_es") == observed.get("cat1_es") == proof.get("source_value") == "Hobby"
-        and row.get("product_url") == observed.get("product_url") == proof.get("official_url")
-        == "https://www.action.com/es-es/p/3220067/megaalbum-de-pegatinas/"
+        and observed.get("_listing_categories") == [category]
+        and row.get("cat1_es") == observed.get("cat1_es") == proof.get("source_value") == category
+        and row.get("product_url") == observed.get("product_url") == proof.get("official_url") == url
     )
 
 
