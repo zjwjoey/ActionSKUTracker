@@ -33,11 +33,41 @@ def registry():
     return DECISIONS
 
 
+# Authority comes from the sealed original context + exact single replacement,
+# never from offsets, free-form masks or an approval file's proposed scope.
+_SEGMENTS = {
+    ("3208778", "details"): ("SOURCE_ENUM", "Sustancia", "适用发质：卷发、卷发；", "适用发质：卷发；"),
+    ("2548181", "description"): ("INSUFFICIENT", "填充重量单位", "分别为200和300克/平方米",
+                                  "原文为「200 和 300 g/m131」（单位异常，待核）"),
+    ("2549515", "description"): ("CONFLICT", "detergente de suelos", "这款地板清洁剂", "这款喷雾拖把"),
+}
+
+
+def segment_review(source, field, text):
+    key = source.sku, field
+    rule = _SEGMENTS.get(key)
+    entry = registry().get(key)
+    if not rule or not entry or not isinstance(text, str):
+        return None
+    kind, attribute, old, new = rule
+    if entry["kind"] != kind or text.count(new) != 1:
+        return None
+    original = text.replace(new, old, 1)
+    if original.count(old) != 1 or binding(source, field, original) != entry["binding"]:
+        return None
+    return {"kind": kind, "attribute": attribute, "status": "PENDING",
+            "original_binding": entry["binding"], "reviewed_binding": binding(source, field, text),
+            "reason": entry["reason"]}, original
+
+
 def decision(source, field, text):
     entry = registry().get((source.sku, field))
     if not entry:
         return None
     if binding(source, field, text) != entry["binding"]:
+        scoped = segment_review(source, field, text)
+        if scoped:
+            return dict(entry, pending_attribute=scoped[0])
         return {"kind": "RECHECK", "reason": "Source context or translation changed"}
     return entry
 

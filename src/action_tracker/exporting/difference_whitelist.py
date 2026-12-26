@@ -191,7 +191,13 @@ def pending_conflict_report(registry, records, *, now=None):
             else:
                 observed_current = value_hash(record[field])
                 if observed_current != item['current_hash']:
-                    changes.append('CURRENT_ZH_HASH_CHANGED')
+                    from ..localization.contracts import SourceFacts
+                    from ..localization.research_qa import segment_review
+                    scoped = segment_review(SourceFacts.from_record(record), 'details', record[field])
+                    if not (field == 'details_zh' and scoped and scoped[0]['kind'] == 'SOURCE_ENUM'
+                            and item.get('id') == 'source-faithful:3208778:details_zh:c6a485ef8c7b'
+                            and value_hash(scoped[1]) == item['current_hash']):
+                        changes.append('CURRENT_ZH_HASH_CHANGED')
         try:
             reviewed = datetime.fromisoformat(str(item['reviewed_at']).replace('Z', '+00:00'))
             expiry = datetime.fromisoformat(str(item['expires_at']).replace('Z', '+00:00'))

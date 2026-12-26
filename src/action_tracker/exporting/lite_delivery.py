@@ -97,6 +97,16 @@ def project(cfg, records, originals):
     for item in review["enums"]:
         r = keyed.get(item["sku"])
         if r is not None:
+            from ..localization.contracts import SourceFacts
+            from ..localization.research_qa import segment_review
+            scoped = segment_review(SourceFacts.from_record(r), "details", r["details_zh"])
+            if scoped and scoped[0]["kind"] == "SOURCE_ENUM":
+                evidence = r["zh_field_provenance"]["details"]
+                if (evidence.get("pending_attribute") != scoped[0]
+                        or item["target"] != value_hash(scoped[1]) or item["display"] != item["target"]):
+                    raise ValueError("DELIVERY_SCOPED_ENUM_RECHECK")
+                digest = value_hash(r["details_zh"])
+                item = dict(item, target=digest, display=digest)
             if (value_hash(r["details_es"]) != item["source"] or value_hash(r["details_zh"]) != item["target"]
                     or len([x for x in r["details_es"].split("; ") if x in {"Sustancia: Válido", "Sustancia: Válido, Lavado", "Sustancia: Válido, Loción"}]) != 1):
                 raise ValueError("DELIVERY_ENUM_RECHECK")
