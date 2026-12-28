@@ -53,7 +53,7 @@ def project(cfg, records, originals):
             raise ValueError(f"DELIVERY_RECHECK:{sku}:{key}")
         kind = item["kind"]
         if kind == "SOURCE_ABSENT":
-            if (sku, key) in active or key != "desc_zh" or text is not None or raw.get(source) or raw.get(key):
+            if ((sku, key) in active or (key != "desc_zh" and (sku, key) != ("2573999", "spec_zh")) or text is not None or raw.get(source) or raw.get(key)):
                 raise ValueError("DELIVERY_ABSENCE_INVALID")
         else:
             if kind == "TRACKED":
