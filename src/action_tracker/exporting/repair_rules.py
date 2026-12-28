@@ -8,6 +8,55 @@ from __future__ import annotations
 
 
 DELIVERY_NOTE_RULE_VERSION = "1.1"
+OMIT_INVALID_SUBSTANCE_RULE = "OMIT_EXACT_INVALID_SUBSTANCE"
+
+
+def has_exact_invalid_substance(source: str | None) -> bool:
+    import re
+
+    return any(
+        re.fullmatch(r"Sustancia\s*:\s*Válido", part.strip())
+        for part in re.split(r"[;；\n]", source or "")
+    )
+
+
+def omit_exact_invalid_substance(value: str | None, source: str | None) -> str | None:
+    """Remove only complete representations of the invalid source pair from display."""
+    import re
+
+    if not value or not has_exact_invalid_substance(source):
+        return value
+    pattern = (
+        r"(^|[;；|｜\n])[ \t]*(?:Sustancia[ \t]*:[ \t]*Válido|"
+        r"来源异常：官网字段Sustancia=Válido|(?:形态|物态)[：:][ \t]*有效)"
+        r"[ \t]*(?=$|[;；|｜\n])"
+    )
+    result = re.sub(pattern, "", value)
+    if result == value:
+        return value
+    return result.lstrip(" ;；|｜\n") or None
+
+
+def exact_invalid_substance_is_omitted(source: str | None, output: str | None) -> bool:
+    """Verify that an invalid enum was omitted without inventing a shape."""
+    import re
+
+    if not has_exact_invalid_substance(source):
+        return False
+    if omit_exact_invalid_substance(output, source) != output:
+        return False
+    # A second, valid Sustancia field may coexist with the invalid entry.
+    # Its translated value remains subject to ordinary source/target QA.
+    state_values = [
+        value.strip() for part in re.split(r"[;；\n]", source or "")
+        for key, separator, value in [part.partition(":")]
+        if separator and key.strip() == "Sustancia"
+    ]
+    valid_state = any(value and not re.match(r"Válido\b", value) for value in state_values)
+    return valid_state or not re.search(
+        r"(?:^|[;；|｜\n])\s*(?:Sustancia|形态|物态)\s*[：:]", output or ""
+    )
+
 
 
 def clean_review_notes(value, *, remarks=False, language="zh"):

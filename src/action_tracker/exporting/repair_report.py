@@ -582,8 +582,10 @@ def audit_repaired_rows(
     allowed_tokens: set[str] | None = None,
     difference_whitelist=None,
     category_mapping: Mapping[str, str] | None = None,
+    omit_invalid_substance: bool = False,
 ) -> dict[str, Any]:
     """Run the field-level localization QA against the actual export rows."""
+    from .repair_rules import OMIT_INVALID_SUBSTANCE_RULE, exact_invalid_substance_is_omitted
     from ..localization.contracts import SourceFacts
     from ..localization.policy import has_ordinary_spanish
     from ..localization.qa import (
@@ -741,6 +743,15 @@ def audit_repaired_rows(
             if finding.rule_id == "NUMERIC_ADDED":
                 if _numeric_addition_explained(source_text, target_text, finding.evidence, all_source_text):
                     continue
+            if (omit_invalid_substance and finding.rule_id == "SOURCE_DETAILS_TYPED_VALUE_INVALID"
+                    and target == "details_zh" and finding.evidence.get("source_key") == "Sustancia"
+                    and finding.evidence.get("source_value") == "Válido"
+                    and exact_invalid_substance_is_omitted(source_text, target_text)):
+                reviewed_enums.append({
+                    "sku": sku, "field": target, "code": finding.rule_id,
+                    "evidence": finding.evidence, "display_rule": OMIT_INVALID_SUBSTANCE_RULE,
+                })
+                continue
             if (finding.rule_id == "SOURCE_DETAILS_TYPED_VALUE_INVALID" and target == "details_zh"
                     and finding.evidence.get("source_key") == "Sustancia" and finding.evidence.get("source_value") in {"Válido", "Válido, Lavado", "Válido, Loción"}
                     and source.get("reviewed_invalid_state") and ("Sustancia: " + finding.evidence["source_value"]) in source_text.split("; ")):

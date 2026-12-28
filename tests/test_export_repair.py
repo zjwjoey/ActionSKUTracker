@@ -504,3 +504,40 @@ def test_business_remarks_projection_keeps_facts_and_audit(tmp_path):
                 assert wb.active["B2"].value == (original if preserve else expected)
             finally:
                 wb.close()
+
+
+def test_export_omits_only_exact_invalid_substance_attribute():
+    from action_tracker.exporting.service import build_es_projection_report, build_es_rows
+    from action_tracker.exporting.repair_rules import omit_exact_invalid_substance
+
+    raw = "Contenido: 63 ml; Sustancia: Válido; Sustancia: Gel; Número del artículo: 1001"
+    record = dict(_record(), details_es=raw, current_price=1.78)
+    rows = build_es_rows([record])
+    assert record["details_es"] == raw
+    assert rows[0]["产品详情"] == "Contenido: 63 ml; Sustancia: Gel; Número del artículo: 1001"
+    assert build_es_projection_report([record], rows)["events"][0]["rule"] == "OMIT_EXACT_INVALID_SUBSTANCE"
+    chinese = "含量：63毫升；来源异常：官网字段Sustancia=Válido；气味：清新"
+    assert omit_exact_invalid_substance(chinese, raw) == "含量：63毫升；气味：清新"
+    for suffix in ("Válido, Lavado", "Válido, Loción", "Gel"):
+        source = f"Sustancia: {suffix}"
+        assert omit_exact_invalid_substance(source, source) == source
+        assert omit_exact_invalid_substance(chinese, source) == chinese
+    assert omit_exact_invalid_substance("描述含有 Sustancia: Válido 的字样", raw) == "描述含有 Sustancia: Válido 的字样"
+
+
+def test_chinese_export_audit_exception_is_limited_to_omitted_invalid_state():
+    raw = "Contenido: 63 ml; Sustancia: Válido"
+    record = dict(_record(), details_es=raw)
+    omitted = _row(产品详情="含量：63毫升")
+    added_state = _row(产品详情="含量：63毫升；形态：凝胶")
+
+    def codes(row, enabled):
+        report = audit_repaired_rows([record], [row], omit_invalid_substance=enabled)
+        return {finding["code"] for finding in report["findings"] if finding["field"] == "details_zh"}
+
+    assert "SOURCE_DETAILS_TYPED_VALUE_INVALID" in codes(omitted, False)
+    assert "SOURCE_DETAILS_TYPED_VALUE_INVALID" not in codes(omitted, True)
+    assert "SOURCE_DETAILS_TYPED_VALUE_INVALID" in codes(added_state, True)
+    assert "NUMERIC_DROPPED" in codes(_row(产品详情="含量：毫升"), True)
+    record["details_es"] = "Contenido: 63 ml; Sustancia: Válido, Loción"
+    assert "SOURCE_DETAILS_TYPED_VALUE_INVALID" in codes(omitted, True)
