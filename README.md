@@ -1,5 +1,17 @@
 # ActionSKUTracker
 
+## 当前主线与换机恢复（2026-12-31）
+
+本次整合截至 2026-12-28 的轻量版变更（55c60bf）。中文审校复用需要匹配西语上下文和证据，类目恢复要求已提交的官方卡片记录。导出区分有依据的缺失值、来源冲突和待审字段。研究说明不能代替翻译审批。
+
+### 在新电脑上继续日更
+
+1. 安装 Python 3.12，在独立虚拟环境内执行 `python -m pip install -r requirements-dev.txt`，令 PYTHONPATH 指向本仓库的 src。先运行离线测试，再接入数据。
+2. 从私有备份恢复六表库到独立数据根的 runtime/file_pipeline/lite/action.sqlite，同时恢复 runtime/file_pipeline/generations、相关配置、字典、恢复包及引用图片。按新环境调整旧绝对路径，单独配置本机凭据。旧部署清单仅供核对。
+3. 参照 [轻量版接入说明](docs/LITE_INTEGRATION.md) 设置隔离的数据根和配置，运行 `python -m action_tracker.lite verify`。核对 runs 末批、商品和翻译记录、历史价格、封存文件、图片及导出结果。核验期间关闭自动采集和正式写入。
+4. 完成隔离验证后再按部署流程绑定生产入口。拉取 main 不会切换当前部署。不要从旧的开发副本启动生产，也不要把业务库、浏览器资料或凭据提交到公开仓库。
+
+
 Action 西班牙站 SKU 自动监测、生命周期管理、西语事实入库、增量中文本地化、严格审计和 Excel 发布系统，面向 Owner、运营人员、开发人员及 AI Coding Agent。
 
 ## 权威数据与版本

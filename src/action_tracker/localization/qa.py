@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import hashlib
 import json
 from collections import Counter
 from dataclasses import dataclass
@@ -1777,6 +1778,79 @@ def _detail_care_findings(source_text, target):
     return []
 
 
+# Exact reviewed alternatives for accessory lighting, colour catcher form and WC cleaner.
+# Both sides must match. Never accept new quantities, negation or another product by analogy.
+_REVIEWED_CONTEXT_PAIRS = {('3225706', 'details', 'paño', '清洁布'): ('Toallitas antitransferencia K2r Colour Catcher Keep It White',
+                                         'Apto para tipo de aparato: Lavadora; Apto para tipo de colada: Lavado a '
+                                         'máquina; Apto para tipo de colada a color: Colada blanca; Cantidad: 18 '
+                                         'unidades; Función: Retención del color; Función de limpieza: No; Sustancia: '
+                                         'Paño; Tipo de cuidado del color – Colada: PREVENCIÓN DE LA PÉRDIDA DE COLOR; '
+                                         'Uso previsto: Lavadora; Número del artículo: 3225706',
+                                         '适用设备类型：洗衣机；适用洗涤类型：机洗；适用衣物颜色：白色衣物；数量：18件；功能：保持衣物颜色；清洁功能：否；形态：布片；衣物护色类型：防止褪色；用途：洗衣机；商品编号：3225706'),
+ ('3225992', 'description', 'goma', '橡胶'): ('Accesorios para el pelo con iluminación led',
+                                            'Lazo para el pelo y coletero\n'
+                                            'Con luz led\n'
+                                            'Puedes elegir entre Stitch, Kuromi, Frozen y las Princesas de Disney\n'
+                                            'Haz que tu peinado sea aún más festivo con este lazo y goma para el pelo '
+                                            'con iluminación led. Las luces integradas también parpadean para crear un '
+                                            'efecto llamativo. Disponible en varios modelos.',
+                                            '含发用蝴蝶结和发圈，配 LED 灯。有史迪奇、酷洛米、《冰雪奇缘》和迪士尼公主等款式。带 LED '
+                                            '灯的蝴蝶结和发圈为造型增添节日气氛，内置的灯还会闪烁，效果醒目。多款可选。'),
+ ('3225992', 'name', 'iluminación', '照明灯'): ('Accesorios para el pelo con iluminación led',
+                                             'Accesorios para el pelo con iluminación led',
+                                             'LED发光发饰'),
+ ('3228890', 'details', 'detergente', '洗洁精'): ('Pastillas para el inodoro Nicols Aroma Vibes',
+                                               'Cantidad: 2 unidades; Contenido: 96 g; Función de limpieza: Sí; Olor: '
+                                               'Flores; Sustancia: Bloque; Tipo de detergente de limpieza de WC: '
+                                               'Producto para la limpieza / refrescante de WC; Número del artículo: '
+                                               '3228890',
+                                               '数量：2件；含量：96 '
+                                               'g；清洁功能：是；气味：花香；形态：块；马桶（WC）清洁剂类型：马桶（WC）清洁/清新产品；商品编号：3228890')}
+
+# "goma para el pelo" denotes the hair tie, with no assertion of rubber content.
+_REVIEWED_CONTEXT_PAIRS["3225992", "description", "iluminación", "照明灯"] = _REVIEWED_CONTEXT_PAIRS[
+    "3225992", "description", "goma", "橡胶"
+]
+
+
+# Spanish catalogue review, 2026-12-19. Bind all six facts and the full translation.
+# 3004235 pillow cover and 3213297 boxer fabric use bamboo fibre, not solid bamboo.
+# 3204597 is a colour catcher, not a cleaning rag. MMMAX and 88 Seoul are
+# commercial identifiers in the two reviewed brand-free food titles.
+_CONTEXTUAL_TERMS = {('2576383', 'name', 'MMMAX', 'SERIES'): 'f42cb3579bd395f7690b129914f939a6db1e180fa63111566b16d2f0f8b30482',
+ ('3004235', 'name', 'bambú', '竹制'): '8fc14452e57c2c4de7201e6ea5d27edbded11939e9e3395c9b5adcc958f20fe8',
+ ('3204597', 'details', 'paño', '清洁布'): '0f8fcc3623d945fab0a831b0f62d0c99669ac89d193c954fbe482fc132f21c85',
+ ('3213297', 'description', 'bambú', '竹制'): '44a85e9d7b9c2336509361f89c0d0fc080425b0659002ab843886b53a5dc5a2f',
+ ('3223910', 'name', '88', 'SERIES'): 'f7cd6b73df8207d3ab501ff7c93429f2ca751d35ddc05c6230b9fcf867ebf4f9'}
+
+
+# Exact reviewed senses: non-slip pads, elastic strap, bamboo viscose,
+# anti-fog cloth, hair ties and candlelight. The same binding also protects
+# the shoe-size list and the XSHOT brand / Turbo Fire model distinction.
+_CONTEXTUAL_TERMS.update({('2559200', 'details', 'Talla de calzado', 'SHOE_RANGES'): '6c09e170337e708ed6356d22533b8e51661b25e74004e746b2d77ab56d33f561',
+ ('2564066', 'description', 'gomas', '橡皮筋'): '7c0b797a36ea83cf426393cd6e4be23faedb86ae1609f04362ae2bef7673a0f0',
+ ('2579949', 'description', 'paño', '清洁布'): '96759e2c391061ac8dbd2c30d59b57b973d49f92d951af5f3fbf4b490ca88313',
+ ('3200420', 'description', 'bambú', '竹制'): 'a563c3800b58ba628a073f6ffe5bb1532fd83a0e7f7f65ba7876e1542865f052',
+ ('3215621', 'description', 'gomas', '橡皮筋'): '17af58c7c4c36baf8449e69d27ad97b231df4a40962c8e4fa5f6a58c46443f7f',
+ ('3216195', 'description', 'iluminación', '照明灯'): '938d423022ad572e5326c709bfd7bc951a844db90f1d1ad7d3961e186e21cc97',
+ ('3221888', 'description', 'goma', '橡胶'): '4a32a3da79d177d948e6d5ec2315c21a78afc42a600c44bde24bb6eb731603f7',
+ ('3225710', 'name', 'XSHOT', 'Turbo Fire'): 'aee15491044194028818beaf9e5f3966de4d1ab9aa5774bf5e680b8cc4442e67'})
+
+
+def _contextual_term(source, field, term, expected, target):
+    digest = _CONTEXTUAL_TERMS.get((source.sku, field, term, expected))
+    if not digest:
+        return False
+    facts = [source.name_es, source.cat1_es, source.cat2_es, source.spec_es,
+             source.desc_es, source.details_es, target]
+    return hashlib.sha256(json.dumps(facts, ensure_ascii=False).encode()).hexdigest() == digest
+
+
+def _reviewed_context_pair(source, field, term, canonical, original, translated):
+    pair = _REVIEWED_CONTEXT_PAIRS.get((source.sku, field, term.casefold(), canonical))
+    return pair is not None and pair == (source.name_es, original, translated)
+
+
 def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_fields: tuple[str, ...], *, terminology: tuple[Mapping[str, Any], ...] = (), semantic_facts: tuple[Any, ...] = (), allow_spec_relocation: bool = True) -> tuple[QAFinding, ...]:
     findings: list[QAFinding] = []
     for field_name in requested_fields:
@@ -1881,6 +1955,10 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                            if field_name in {"description", "details"} else target)
         if field_name == "details":
             residual_target = mask_verified_detail_source_notes(source_text, residual_target)
+        reviewed_turbo = (field_name == "name" and "Turbo Fire" in target
+                          and _contextual_term(source, field_name, "XSHOT", "Turbo Fire", target))
+        if reviewed_turbo:
+            residual_target = residual_target.removeprefix("Turbo Fire")
         if has_ordinary_spanish(residual_target, allowed_tokens=allowed_display_tokens):
             findings.append(QAFinding("SPANISH_RESIDUAL", "ERROR", field_name, {"value": target}, source=source_text, target=target, blocking=True))
         # Technical/numeric guards cannot detect an omitted ordinary product
@@ -2000,6 +2078,9 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                         r"(?:不是|并非|不属于|不采用|没有|非)\s*" + re.escape(alias),
                         "", affirmative_target, flags=re.I)
                 represented = any(alias.casefold() in affirmative_target.casefold() for alias in aliases)
+            if not represented and fact_type in {"PRODUCT_TYPE", "MATERIAL"}:
+                represented = (_reviewed_context_pair(source, field_name, source_term, canonical, source_text, target)
+                               or _contextual_term(source, field_name, source_term, canonical, target))
             if _source_term_present(source_text, source_term) and not represented:
                 findings.append(QAFinding(
                     "SEMANTIC_FACT_DROPPED", "ERROR", field_name,
@@ -2016,6 +2097,11 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                     blocking=True,
                 ))
         source_numbers, target_numbers = _numbers(source_text), _numbers(target)
+        if field_name == "details" and _contextual_term(
+                source, field_name, "Talla de calzado", "SHOE_RANGES", target):
+            # Commas between ranges separate sizes, not decimal fractions.
+            source_numbers = _numbers(source_text.replace(
+                "23-25,26-28,29-31,32-34", "23-25、26-28、29-31、32-34"))
         # Ordinary translations cannot import quantities from other fields.
         # Preserve the established canonical-spec relocation contract only
         # for spec; independent source numbers avoid joined thousands groups.
@@ -2054,6 +2140,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
             dropped["7"] -= 1
             if dropped["7"] <= 0:
                 del dropped["7"]
+        if dropped == {"88": 1} and _contextual_term(source, field_name, "88", "SERIES", target):
+            del dropped["88"]
         # Canonical spec may repeat an official relocated number (40cm plus
         # 40×40cm). Other fields require their own source evidence.
         # Chinese classifiers such as ``一条``/``一天`` are often introduced
@@ -2116,6 +2204,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
             if actual_count < expected_count:
                 if kind == "TECH" and _is_ordinary_spanish_uppercase_token(source_text, value):
                     continue
+                if reviewed_turbo and kind == "TECH" and value == "XSHOT":
+                    continue
                 if kind == "TECH" and _is_omittable_display_brand_tech(source_text, value, target, semantic_facts=semantic_facts, field_name=field_name):
                     continue
                 if kind == "TECH" and (mdf_material_preserved and value.casefold() == "mdf"
@@ -2141,6 +2231,8 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
             if kind in {"URL", "SKU", "EAN", "MODEL", "TECH", "CERTIFICATION", "CAPACITY", "BATTERY_CAPACITY", "POWER", "VOLTAGE"}:
                 if kind == "TECH" and _is_ordinary_spanish_uppercase_token(source_text, value):
                     continue
+                if reviewed_turbo and kind == "TECH" and value == "XSHOT":
+                    continue
                 if kind == "TECH" and _is_omittable_display_brand_tech(source_text, value, target, semantic_facts=semantic_facts, field_name=field_name):
                     continue
                 if kind == "TECH":
@@ -2160,6 +2252,9 @@ def audit_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
                 if actual_count < expected_count:
                     if kind == "TECH" and (mdf_material_preserved and value.casefold() == "mdf"
                         or _is_allowed_translated_tech_token(source_text, value, target)):
+                        continue
+                    if (kind == "TECH" and value == "MMMAX" and expected_count == 1 and actual_count == 0
+                            and _contextual_term(source, field_name, value, "SERIES", target)):
                         continue
                     if kind == "TECH" and _is_omittable_display_brand_tech(source_text, value, target, semantic_facts=semantic_facts, field_name=field_name):
                         continue
@@ -2214,4 +2309,9 @@ def guard_translation(source: SourceFacts, fields: Mapping[str, Any], requested_
         result["canonical_findings"] = canonical.get("findings", [])
         result["canonical"] = canonical
         result["overall_ready"] = not findings and canonical.get("status") in {"PASS", "NOT_REQUIRED"}
+    if production and len(requested_fields) == 1 and context is not None:
+        from .research_qa import resolve
+        field = requested_fields[0]
+        return resolve(result, source, field, fields.get(field), lambda src: audit_translation(
+            src, fields, requested_fields, terminology=terminology, semantic_facts=semantic_facts))
     return result
