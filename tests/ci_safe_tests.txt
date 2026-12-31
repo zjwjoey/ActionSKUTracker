@@ -305,3 +305,10 @@ tests/test_lite_integration.py
 tests/test_colour_catcher_form_qa.py
 tests/test_file_semantic_review.py
 tests/test_availability_warning.py
+tests/test_card_evidence_dec26.py
+tests/test_context_pairs_dec19.py
+tests/test_contextual_terms_zh22.py
+tests/test_off_list_approval.py
+tests/test_pending_segments.py
+tests/test_research_localization.py
+tests/test_reviewed_terms_369.py
