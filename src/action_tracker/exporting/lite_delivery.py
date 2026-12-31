@@ -53,7 +53,7 @@ def project(cfg, records, originals):
             raise ValueError(f"DELIVERY_RECHECK:{sku}:{key}")
         kind = item["kind"]
         if kind == "SOURCE_ABSENT":
-            if (sku, key) in active or key != "desc_zh" or text is not None or raw.get(source) or raw.get(key):
+            if ((sku, key) in active or (key != "desc_zh" and (sku, key) != ("2573999", "spec_zh")) or text is not None or raw.get(source) or raw.get(key)):
                 raise ValueError("DELIVERY_ABSENCE_INVALID")
         else:
             if kind == "TRACKED":
@@ -73,10 +73,20 @@ def project(cfg, records, originals):
                 qa_row = {**raw, source: "; ".join(p for p in parts if p != "Sustancia: Válido")}
             if not fl.field_qa(engine, qa_row, f, text)["overall_ready"]:
                 raise ValueError(f"DELIVERY_QA_FAILED:{sku}:{key}")
+        approved_by, approved_at = review["approved_by"], review["approved_at"]
+        if "absence_approval" in item:
+            evidence = item["absence_approval"]
+            stamp = datetime.fromisoformat(evidence["approved_at"])
+            if (sku != "2573999" or key not in {"spec_zh", "desc_zh"} or kind != "SOURCE_ABSENT"
+                    or not evidence["approved_by"].startswith("agent:")
+                    or not evidence["evidence_url"].startswith("https://www.action.com/es-es/p/2573999/")
+                    or stamp.utcoffset() is None or stamp > datetime.now(timezone.utc)):
+                raise ValueError("DELIVERY_ABSENCE_APPROVAL_INVALID")
+            approved_by, approved_at = evidence["approved_by"], evidence["approved_at"]
         r[key] = text
         r["zh_field_provenance"][f] = dict(value=text, source_hash=item["source"],
             review_status="APPROVED_SOURCE_ABSENT" if text is None else "APPROVED",
-            approved_by=review["approved_by"], approved_at=review["approved_at"],
+            approved_by=approved_by, approved_at=approved_at,
             freshness_status="CURRENT", source="DISPLAY_REVIEW_ONLY", tracking_id=item.get("id"))
         r.setdefault("delivery_reviews", []).append(item)
     for sku in {sku for sku, _ in seen} & keyed.keys():
@@ -97,8 +107,22 @@ def project(cfg, records, originals):
     for item in review["enums"]:
         r = keyed.get(item["sku"])
         if r is not None:
+            from ..localization.contracts import SourceFacts
+            from ..localization.research_qa import segment_review
+            scoped = segment_review(SourceFacts.from_record(r), "details", r["details_zh"])
+            if scoped and scoped[0]["kind"] == "SOURCE_ENUM":
+                evidence = r["zh_field_provenance"]["details"]
+                if (evidence.get("pending_attribute") != scoped[0]
+                        or item["target"] != value_hash(scoped[1]) or item["display"] != item["target"]):
+                    raise ValueError("DELIVERY_SCOPED_ENUM_RECHECK")
+                digest = value_hash(r["details_zh"])
+                item = dict(item, target=digest, display=digest)
             if (value_hash(r["details_es"]) != item["source"] or value_hash(r["details_zh"]) != item["target"]
                     or len([x for x in r["details_es"].split("; ") if x in {"Sustancia: Válido", "Sustancia: Válido, Lavado", "Sustancia: Válido, Loción"}]) != 1):
                 raise ValueError("DELIVERY_ENUM_RECHECK")
             r["reviewed_invalid_state"] = item
+    # Existing approvals and display reviews remain mandatory. Never copy
+    # text, change a price or create provenance from a research decision.
+    from ..localization.research_qa import check_delivery
+    check_delivery(keyed)
     return records

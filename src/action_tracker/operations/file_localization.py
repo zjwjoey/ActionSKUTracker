@@ -19,6 +19,7 @@ from ..localization.engine import LocalizationEngine
 from ..localization.knowledge import KnowledgeLoader
 from ..localization.product_family import build_translation_context
 from ..localization.qa import guard_translation
+from ..localization.research_qa import registry as research_registry, segment_review, signature
 from ..localization.release_gate import CURRENT_FRESHNESS
 from ..services.hashing import localization_field_source_hash, localization_source_hash
 from ..services.listing_evidence import file_committed_listing_baseline
@@ -82,10 +83,11 @@ def apply_file_localization(cfg: dict, *, run_id: str, approval_path: Path, appr
         load_dictionary_context(cfg)
         engine = LocalizationEngine(knowledge=KnowledgeLoader(Path(cfg["paths"]["dictionary_baseline"])).load())
         registry = conflict_tracking_from_config(cfg)
-        blocked = pending_conflict_report(registry, rows.values())["blocked_fields_by_sku"] if registry else {}
+        tracking = pending_conflict_report(registry, rows.values()) if registry else {}
+        blocked = tracking.get("blocked_fields_by_sku", {})
         ledger = _json(generation / _APPROVALS_FILE) if _APPROVALS_FILE in current["files"] else {"records": {}}
         listing = file_committed_listing_baseline(cfg) if any(edit.get("source_recovery") for edit in approval["fields"]) else {}
-        edits = _checked_edits(approval, rows, engine, blocked, ledger, approval_sha256, revision_id, human=human, listing=listing)
+        edits = _checked_edits(approval, rows, engine, blocked, ledger, approval_sha256, revision_id, human=human, listing=listing, tracking=tracking.get("entries", ()))
         target = root / "generations" / revision_id
         expected = {sku: {**row, **edits.get(sku, {})} for sku, row in rows.items()}
         file_names = (*_FILES.values(), _APPROVALS_FILE, _PATCH_FILE)
@@ -154,6 +156,32 @@ def apply_file_localization(cfg: dict, *, run_id: str, approval_path: Path, appr
         lock.release()
 
 
+def _verified_category_recovery(edit: dict, row: dict, observed: dict) -> bool:
+    """Recover only individually reviewed, hash-bound single-category cards."""
+    proof = edit.get("source_recovery")
+    if not isinstance(proof, dict) or edit.get("field") != "cat1":
+        return False
+    pins = {
+        '3220067': ('Hobby', 'https://www.action.com/es-es/p/3220067/megaalbum-de-pegatinas/', 'bd00074187be00aa9d7ad69e0bf1d1ee3135a249f8ac8f0c7b7adface3739354'),
+        '3219431': ('Cuidado personal', 'https://www.action.com/es-es/p/3219431/mascarilla-facial-doble-skin-bliss/', '8362c9bd2f0b0acec1c11df9af16c1e1d114c4e808f6419a0491c8ca02c7fa30'),
+        '3207655': ('Oficina y papelería', 'https://www.action.com/es-es/p/3207655/album-fotografico-con-fundas-insertables/', 'dafd5139b55b720a2076f558c2254758b97d67cb064f90ac7b758de5a398c842'),
+    }
+    sku = edit.get("sku")
+    if not isinstance(sku, str) or sku not in pins:
+        return False
+    category, url, digest = pins[sku]
+    return (
+        sku == row.get("sku") == observed.get("sku")
+        and proof.get("kind") == "COMMITTED_OFFICIAL_LISTING_CATEGORY"
+        and observed.get("_listing_evidence_confidence") == "COMMITTED_HASH_BOUND"
+        and observed.get("_listing_evidence_hash") == proof.get("listing_evidence_hash") == digest
+        and observed.get("_canonical_confirmation_pending") == []
+        and observed.get("_listing_categories") == [category]
+        and row.get("cat1_es") == observed.get("cat1_es") == proof.get("source_value") == category
+        and row.get("product_url") == observed.get("product_url") == proof.get("official_url") == url
+    )
+
+
 def _verified_spec_recovery(edit: dict, row: dict, observed: dict) -> bool:
     """Resolve historical evidence damage only from the same committed official card."""
     proof = edit.get("source_recovery")
@@ -196,11 +224,16 @@ def semantic_review_matches(proof, row, sku, field, target, actor):
     """Verify an agent's per-field judgment, never infer it from a QA pass."""
     if not isinstance(proof, dict) or not isinstance(actor, str) or not actor.startswith("agent:") or not actor[6:].strip():
         return False
+    scoped = segment_review(SourceFacts.from_record(row), field, target)
+    if scoped:
+        if (proof.get("verdict") != "SCOPED_TRANSLATION_MATCH" or proof.get("pending_attribute") != scoped[0]
+                or proof.get("edit_evidence_sufficient") is not True):
+            return False
+    elif (proof.get("verdict") != "MEANING_MATCH" or proof.get("conflict") is not False
+          or proof.get("evidence_sufficient") is not True or "pending_attribute" in proof):
+        return False
     return (
-        proof.get("verdict") == "MEANING_MATCH"
-        and proof.get("conflict") is False
-        and proof.get("evidence_sufficient") is True
-        and proof.get("reviewer") == actor
+        proof.get("reviewer") == actor
         and proof.get("sku") == sku == row.get("sku")
         and proof.get("field") == field
         and isinstance(proof.get("basis"), str) and bool(proof["basis"].strip())
@@ -211,7 +244,30 @@ def semantic_review_matches(proof, row, sku, field, target, actor):
     )
 
 
-def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id, *, human, listing):
+def _scoped_edit(engine, row, field, target, qa, proof, actor):
+    scoped = segment_review(SourceFacts.from_record(row), field, target)
+    if (not scoped or scoped[1] != row.get(CANONICAL_TO_ZH[field])
+            or not semantic_review_matches(proof, row, row["sku"], field, target, actor)
+            or qa["canonical_findings"] or qa["canonical_status"] not in {"PASS", "NOT_REQUIRED"}):
+        return False
+    hold, original = scoped
+    if hold["kind"] != "SOURCE_ENUM":
+        return qa["overall_ready"] and qa.get("research_review", {}).get("kind") == hold["kind"]
+    # The raw enum remains blocked. Require identical evidence AND run the normal
+    # gate on every other attribute, excluding only the pinned invalid pair.
+    issues = qa["findings"]
+    if (len(issues) != 1 or issues[0]["rule_id"] != "SOURCE_DETAILS_TYPED_VALUE_INVALID"
+            or signature(issues) != research_registry()[row["sku"], field]["signature"]):
+        return False
+    es, zh = "Sustancia: Válido; ", "来源异常：官网字段Sustancia=Válido；"
+    if row["details_es"].count(es) != 1 or original.count(zh) != 1 or target.count(zh) != 1:
+        return False
+    projected = dict(row, details_es=row["details_es"].replace(es, "", 1))
+    clean = field_qa(engine, projected, field, target.replace(zh, "", 1))
+    return clean["overall_ready"] and not clean["findings"] and not clean["canonical_findings"]
+
+
+def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id, *, human, listing, tracking=()):
     edits = {}
     seen = set()
     for edit in approval["fields"]:
@@ -224,7 +280,16 @@ def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id,
             raise ValueError(f"FILE_LOCALIZATION_FIELD_INVALID:{sku}:{field}")
         row, key = rows[sku], CANONICAL_TO_ZH[field]
         unchanged = target == row.get(key)
-        if ((sku, key) in seen or key in blocked.get(sku, ()) or not str(row.get(CANONICAL_TO_SOURCE[field]) or "").strip()
+        locked = key in blocked.get(sku, ())
+        if locked:
+            active = [item for item in tracking if (item["sku"], item["field"]) == (sku, key)]
+            # The only tracked exception must also pass _scoped_edit below.
+            locked = not (len(active) == 1 and active[0]["requires_recheck"] is False
+                          and active[0]["entry_id"] == "source-faithful:3208778:details_zh:c6a485ef8c7b"
+                          and active[0]["observed_current_hash"] == value_hash(row.get(key))
+                          and research_registry().get((sku, field), {}).get("kind") == "SOURCE_ENUM"
+                          and segment_review(SourceFacts.from_record(row), field, target))
+        if ((sku, key) in seen or locked or not str(row.get(CANONICAL_TO_SOURCE[field]) or "").strip()
                 or value_hash(row.get(key)) != edit.get("before_sha256")
                 or value_hash(target) != edit.get("target_sha256") or (decision == "KEEP") != unchanged
                 or localization_field_source_hash(row, field) != edit.get("source_hash")):
@@ -234,13 +299,20 @@ def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id,
             raise ValueError(f"FILE_LOCALIZATION_SEMANTIC_REVIEW_REQUIRED:{sku}:{field}")
         damage = engine.knowledge.get("source_damage_by_sku", {}).get(sku, ())
         source_key = CANONICAL_TO_SOURCE[field]
-        recovered = _verified_spec_recovery(edit, row, listing.get(sku, {}))
+        recovered = (_verified_spec_recovery(edit, row, listing.get(sku, {}))
+                     or _verified_category_recovery(edit, row, listing.get(sku, {})))
         if edit.get("source_recovery") and not recovered:
             raise ValueError(f"FILE_LOCALIZATION_SOURCE_RECOVERY_MISMATCH:{sku}:{field}")
         if (source_key in damage or source_key.replace("_es", "_es_raw") in damage) and not recovered:
             raise ValueError(f"FILE_LOCALIZATION_SOURCE_DAMAGE:{sku}:{field}")
         qa = field_qa(engine, row, field, target)
-        if not qa["overall_ready"]:
+        # A research display acknowledgement is never write permission.
+        registered = research_registry().get((sku, field), {})
+        protected = registered.get("kind") in {"CONFLICT", "INSUFFICIENT", "SOURCE_ENUM"}
+        if protected:
+            if human or not _scoped_edit(engine, row, field, target, qa, edit.get("semantic_review"), approval["approved_by"]):
+                raise ValueError(f"FILE_LOCALIZATION_SOURCE_REVIEW_REQUIRED:{sku}:{field}")
+        elif not qa["overall_ready"]:
             codes = [item.get("code") or item["rule_id"] for item in (*qa["findings"], *qa["canonical_findings"])]
             raise ValueError(f"FILE_LOCALIZATION_QA_BLOCKED:{sku}:{field}:{','.join(codes)}")
         seen.add((sku, key))
@@ -253,6 +325,10 @@ def _checked_edits(approval, rows, engine, blocked, ledger, digest, revision_id,
                                      "approval_sha256": digest, "approved_by": approval["approved_by"],
                                      "applied_commit_id": revision_id, "source": "CODEX_SOURCE_REVIEW",
                                      "approval_mode": approval["approval_mode"], "policy_version": POLICY_VERSION}
+        if protected:
+            entry["fields"][field]["pending_attribute"] = edit["semantic_review"]["pending_attribute"]
+        if qa.get("research_notes"):
+            entry["fields"][field]["research_notes"] = qa["research_notes"]
         if not human:
             entry["fields"][field]["semantic_review"] = edit["semantic_review"]
         if edit.get("source_recovery"):

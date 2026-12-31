@@ -31,7 +31,8 @@ from .dictionary_join import (
     unresolved_brand_ids_for_records,
 )
 from .repair import ExportRepairEngine, default_overrides_path
-from .repair_report import ExportRepairReport, audit_repaired_rows
+from .repair_report import ExportRepairReport, RepairEvent, audit_repaired_rows
+from .repair_rules import OMIT_INVALID_SUBSTANCE_RULE, has_exact_invalid_substance, omit_exact_invalid_substance
 from .excel_writer import write_catalog_xlsx
 from .profiles import ExportProfile, ExportProfileError, load_profile, annotated_profile
 
@@ -244,6 +245,20 @@ def build_final_zh_projection(
     except DictionaryJoinError as exc:
         raise ExportValidationError(str(exc)) from exc
     rows, note_cleanup = _clean_delivery_notes(cfg, rows, language="zh", report=report, business=mode == PRODUCTION_RELEASE)
+    if mode != ANNOTATED_RELEASE:
+        detail_sources = {str(record["sku"]): record.get("details_es") for record in source.records}
+        for row in rows:
+            sku = str(row["编号"])
+            source_detail = detail_sources[sku]
+            before = row["产品详情"]
+            after = omit_exact_invalid_substance(before, source_detail)
+            if before != after:
+                row["产品详情"] = after
+                report.events.append(RepairEvent(
+                    sku=sku, field="details_zh", source_field="details_es", source=source_detail,
+                    source_hash=hashlib.sha256(source_detail.encode("utf-8")).hexdigest(),
+                    before=before, after=after, rule=OMIT_INVALID_SUBSTANCE_RULE, rule_version="1",
+                ))
     validate_zh_rows_against_source(rows, source.records)
     validate_output_rows(rows)
     # Finalize can discover empty targets. It must run before the audit and
@@ -255,6 +270,7 @@ def build_final_zh_projection(
     from .difference_whitelist import whitelist_from_config
     audit = audit_repaired_rows(source.records, rows, allowed_tokens=allowed_tokens,
                                difference_whitelist=whitelist_from_config(cfg),
+                               omit_invalid_substance=mode != ANNOTATED_RELEASE,
                                category_mapping={key: str(value.get('cat1_zh') or '')
                                    for key, value in dictionary.category_by_cat1.items()} if dictionary else None)
     report.set_audit(audit)
@@ -991,7 +1007,9 @@ def build_es_rows(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             "原价": _display_original_price(record),
             "单价": _text(record.get("unit_price")),
             "描述": _text_or_none(record.get("desc_es")),
-            "产品详情": project_spanish_details(record.get("details_es")),
+            "产品详情": omit_exact_invalid_substance(
+                project_spanish_details(record.get("details_es")), record.get("details_es")
+            ),
             "图片链接": _text_or_none(record.get("image_url")),
             "商品链接": _text(record.get("product_url")),
             "备注": _es_remarks(record),
@@ -1011,8 +1029,10 @@ def build_es_projection_report(records: Iterable[dict[str, Any]], rows: Iterable
         before = _text_or_none(record.get("details_es"))
         after = row["产品详情"]
         if before != after:
+            rule = (OMIT_INVALID_SUBSTANCE_RULE if has_exact_invalid_substance(before)
+                    and after != project_spanish_details(before) else "COMPOUND_LABEL_AND_EXACT_DUPLICATE_DISPLAY")
             events.append({"sku": sku, "field": "details_es", "before": before, "after": after,
-                           "rule": "COMPOUND_LABEL_AND_EXACT_DUPLICATE_DISPLAY", "rule_version": "1",
+                           "rule": rule, "rule_version": "1",
                            "source_hash": hashlib.sha256(str(before or "").encode("utf-8")).hexdigest()})
         findings.extend({"sku": sku, **finding} for finding in spanish_source_findings(record.get("desc_es"), record.get("details_es")))
     return {"version": "ES_DISPLAY_V1", "source_modified": False,
